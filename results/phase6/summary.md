@@ -6,7 +6,7 @@
 
 | attack | defence | n | final acc (%) | final ASR (%) | max ASR r≥3 (%) | attacker uploads in | honest rejections |
 |---|---|---|---|---|---|---|---|
-| none | fedavg | 1 | 72.2 | – | – | – | 0 |
+| none | fedavg | 2 | 63.1 ± 9.1 | – | – | – | 0 ± 0 |
 | none | median | 2 | 73.5 ± 1.4 | – | – | – | 0 ± 0 |
 | none | krum | 3 | 72.2 ± 2.4 | – | – | – | 270 ± 0 |
 | none | full | 3 | 74.3 ± 1.4 | – | – | – | 12 ± 4 |
@@ -20,7 +20,7 @@
 | labelflip | full | 3 | 73.4 ± 1.2 | – | – | 0 ± 0 | 0 ± 0 |
 | backdoor | fedavg | 2 | 74.5 ± 0.1 | 87.3 ± 0.9 | 87.5 ± 0.6 | 90 ± 0 | 0 ± 0 |
 | backdoor | median | 3 | 73.7 ± 1.2 | 4.0 ± 0.3 | 5.0 ± 0.3 | 90 ± 0 | 0 ± 0 |
-| backdoor | krum | 2 | 73.0 ± 0.9 | 1.2 ± 0.8 | 7.6 ± 0.8 | 0 ± 0 | 180 ± 0 |
+| backdoor | krum | 3 | 61.1 ± 16.8 | 1.3 ± 0.7 | 7.6 ± 0.8 | 0 ± 0 | 124 ± 79 |
 | backdoor | full | 3 | 73.4 ± 1.2 | 1.8 ± 0.3 | 3.8 ± 0.5 | 0 ± 0 | 0 ± 0 |
 
 ### non-IID (Dirichlet 0.5)
@@ -67,7 +67,7 @@
 
 | configuration | n | round total | of which aggregation | of which proofs (ZK) | MPC |
 |---|---|---|---|---|---|
-| iid_none_fedavg | 1 | 0.00 | 0.00 | 0.00 | 0.00 |
+| iid_none_fedavg | 2 | 0.00 ± 0.00 | 0.00 ± 0.00 | 0.00 ± 0.00 | 0.00 ± 0.00 |
 | iid_none_median | 2 | 0.00 ± 0.00 | 0.00 ± 0.00 | 0.00 ± 0.00 | 0.00 ± 0.00 |
 | iid_none_krum | 3 | 0.00 ± 0.00 | 0.00 ± 0.00 | 0.00 ± 0.00 | 0.00 ± 0.00 |
 | iid_none_full | 3 | 0.00 ± 0.00 | 0.00 ± 0.00 | 0.00 ± 0.00 | 0.00 ± 0.00 |
