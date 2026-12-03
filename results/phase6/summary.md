@@ -6,8 +6,8 @@
 
 | attack | defence | n | final acc (%) | final ASR (%) | max ASR r≥3 (%) | attacker uploads in | honest rejections |
 |---|---|---|---|---|---|---|---|
-| none | fedavg | 3 | 66.6 ± 4.1 | – | – | – | 0 ± 0 |
-| none | median | 3 | 70.0 ± 5.1 | – | – | – | 0 ± 0 |
+| none | fedavg | 3 | 69.3 ± 2.4 | – | – | – | 0 ± 0 |
+| none | median | 3 | 71.9 ± 2.5 | – | – | – | 0 ± 0 |
 | none | krum | 3 | 72.2 ± 2.4 | – | – | – | 270 ± 0 |
 | none | full | 3 | 74.3 ± 1.4 | – | – | – | 12 ± 4 |
 | signflip | fedavg | 3 | 10.0 ± 0.0 | – | – | 90 ± 0 | 0 ± 0 |
