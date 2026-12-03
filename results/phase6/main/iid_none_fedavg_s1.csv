@@ -1,4 +1,8 @@
-round,global_acc,global_loss,rejected,malicious_caught,honest_rejected,backdoor_asr,attack_on,malicious_included,rej_screen,rej_class,rej_collusion,rej_reputation,collusion_max_cos,rej_vss,bad_reveal_holders,round_discarded,server_alarms,privacy_breach,model_alarms,rej_zk,zk_late_removed
-0,19.0300,2.264337,,0,0,,0,0,,,,,,,,0,0,,,,
-1,41.6700,1.672088,,0,0,,0,0,,,,,,,,0,0,,,,
-2,53.9500,1.298464,,0,0,,0,0,,,,,,,,0,0,,,,
+round,global_acc,global_loss,rejected,malicious_caught,honest_rejected,backdoor_asr,attack_on,malicious_included,rej_screen,rej_class,rej_collusion,rej_reputation,collusion_max_cos,rej_vss,bad_reveal_holders,round_discarded,server_alarms,privacy_breach,model_alarms,rej_zk,zk_late_removed,train_s,aggregate_s,secagg_s,zk_s,mpc_s
+0,19.0300,2.264337,,0,0,,0,0,,,,,,,,0,0,,,,,10.194,0.000,0.000,0.000,0.000
+1,41.6700,1.672088,,0,0,,0,0,,,,,,,,0,0,,,,,11.092,0.000,0.000,0.000,0.000
+2,53.9500,1.298464,,0,0,,0,0,,,,,,,,0,0,,,,,11.116,0.000,0.000,0.000,0.000
+3,59.4900,1.159766,,0,0,,0,0,,,,,,,,0,0,,,,,11.038,0.000,0.000,0.000,0.000
+4,60.0900,1.108193,,0,0,,0,0,,,,,,,,0,0,,,,,11.074,0.000,0.000,0.000,0.000
+5,63.1300,1.046835,,0,0,,0,0,,,,,,,,0,0,,,,,11.107,0.000,0.000,0.000,0.000
+6,64.8900,1.023451,,0,0,,0,0,,,,,,,,0,0,,,,,11.333,0.000,0.000,0.000,0.000

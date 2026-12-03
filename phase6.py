@@ -18,6 +18,10 @@ Blocks
             commitlie (C1 lie, Phase 5), badshare and badreveal (Phase 3), split_accepted and
             wrong_model (malicious server, Phase 4).
   chain     the full system on the local chain (--onchain), 5 rounds, seed 1: gas per round.
+  cost      time per round (training, aggregation, secure aggregation, proofs, MPC): IID, no
+            attack, 10 rounds, seed 1, for FedAvg, Median, Krum, the full system and the full
+            system with MPC screening. Runs one at a time, so the timings are not shared with
+            other runs.
 
 Every finished run leaves results/phase6/<block>/<name>.csv (and .log); a run whose CSV already has
 all its rounds is skipped, so the script can be stopped and started again.
@@ -65,6 +69,10 @@ def jobs(rounds_main=30, rounds_proto=20, seeds=SEEDS):
                         args=FULL + extra + ["--seed", str(seed)]))
     out.append(dict(block="chain", name="iid_none_full_onchain_s1", rounds=5, mpc=False,
                     args=FULL + attack_args("none") + ["--seed", "1", "--onchain"]))
+    for dfn in ("fedavg", "median", "krum", "full", "fullmpc"):
+        extra = DEF["full"] + ["--screening", "mpc"] if dfn == "fullmpc" else DEF[dfn]
+        out.append(dict(block="cost", name=f"iid_none_{dfn}_s1", rounds=10, mpc=True,
+                        args=extra + attack_args("none") + ["--seed", "1"]))
     return out
 
 
@@ -85,7 +93,7 @@ def command(job):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("-j", type=int, default=3, help="runs at a time (MPC runs always one at a time)")
-    ap.add_argument("--only", choices=["main", "mpc", "protocol", "chain"], action="append")
+    ap.add_argument("--only", choices=["main", "mpc", "protocol", "chain", "cost"], action="append")
     ap.add_argument("--match", action="append", help="only runs whose name contains this (repeatable)")
     ap.add_argument("--list", action="store_true")
     ap.add_argument("--smoke", action="store_true", help="each distinct configuration, 2 rounds, seed 1")
@@ -104,9 +112,11 @@ def main():
             print(("done  " if done(j) else "todo  ") + j["block"] + "/" + j["name"])
         print(f"{sum(not done(j) for j in todo)} of {len(todo)} runs still to do")
         return
-    if any(j["mpc"] for j in todo) and not os.environ.get("BCFL_MPSPDZ"):
-        print("BCFL_MPSPDZ is not set: the mpc block is skipped")
-        todo = [j for j in todo if not j["mpc"]]
+    if not os.environ.get("BCFL_MPSPDZ"):
+        skip = [j for j in todo if "--screening" in j["args"]]
+        if skip:
+            print(f"BCFL_MPSPDZ is not set: {len(skip)} MPC runs skipped")
+        todo = [j for j in todo if "--screening" not in j["args"]]
     todo = [j for j in todo if not done(j)]
     for b in {j["block"] for j in todo}:
         os.makedirs(os.path.join(OUT, b), exist_ok=True)
@@ -115,9 +125,17 @@ def main():
     print(f"{len(todo)} runs to do ({len(parallel)} in parallel, {len(serial)} one at a time)")
     t0, running, finished, failed = time.time(), {}, 0, []
     free_slots = list(range(a.j))
+    started = [0]
 
     def start(job, slot):
-        env = dict(os.environ, BCFL_CHAIN_PORT=str(8545 + 10 * slot), OMP_NUM_THREADS="2", MKL_NUM_THREADS="2")
+        # every run gets its own chain port (a finished run's anvil can take a moment to exit; a new
+        # run on the same port would attach to it), and runs start a few seconds apart (anvil
+        # launches that all start at once can time out)
+        port = 9000 + 7 * (started[0] % 500)
+        started[0] += 1
+        if started[0] > 1:
+            time.sleep(5)
+        env = dict(os.environ, BCFL_CHAIN_PORT=str(port), OMP_NUM_THREADS="2", MKL_NUM_THREADS="2")
         log = open(os.path.join(OUT, job["block"], job["name"] + ".log"), "w")
         return subprocess.Popen(command(job), stdout=log, stderr=subprocess.STDOUT, env=env), log
 

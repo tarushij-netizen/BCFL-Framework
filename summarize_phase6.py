@@ -107,16 +107,15 @@ for split in ("iid", "noniid"):
     emit()
 
 emit("## Screening inside the committee MPC (non-IID)\n")
-emit("| attack | system | n | final acc (%) | final ASR (%) | attacker uploads in | honest rejections | MPC s/round |")
-emit("|---|---|---|---|---|---|---|---|")
+emit("| attack | system | n | final acc (%) | final ASR (%) | attacker uploads in | honest rejections |")
+emit("|---|---|---|---|---|---|---|")
 for atk in ("none", "backdoor"):
     for blk, key, lab in (("main", f"noniid_{atk}_full", "full, plaintext screening"),
                           ("mpc", f"noniid_{atk}_fullmpc", "full, MPC screening")):
         if nseeds(blk, key):
             emit(f"| {atk} | {lab} | {nseeds(blk, key)} | {col(blk, key, 'acc')} | "
                  f"{col(blk, key, 'asr') if atk == 'backdoor' else '–'} | "
-                 f"{col(blk, key, 'mal_in', '{:.0f}') if atk != 'none' else '–'} | {col(blk, key, 'hrej', '{:.0f}')} | "
-                 f"{col(blk, key, 'mpc_s', '{:.2f}') if blk == 'mpc' else '–'} |")
+                 f"{col(blk, key, 'mal_in', '{:.0f}') if atk != 'none' else '–'} | {col(blk, key, 'hrej', '{:.0f}')} |")
 emit()
 
 emit("## Attacks on the protocol (full system, IID)\n")
@@ -132,14 +131,18 @@ for pa in ("commitlie", "badshare", "badreveal", "split_accepted", "wrong_model"
              f"{col('protocol', key, 'model_alarms', '{:.0f}')} |")
 emit()
 
-emit("## Cost per round (seconds, this machine, all clients simulated in one process)\n")
-emit("| configuration | n | round total | of which aggregation | of which proofs (ZK) | MPC |")
-emit("|---|---|---|---|---|---|")
-for blk, key in (("main", "iid_none_fedavg"), ("main", "iid_none_median"), ("main", "iid_none_krum"),
-                 ("main", "iid_none_full"), ("mpc", "noniid_none_fullmpc")):
-    if nseeds(blk, key):
-        emit(f"| {key} | {nseeds(blk, key)} | {col(blk, key, 'round_s', '{:.2f}')} | {col(blk, key, 'agg_s', '{:.2f}')} | "
-             f"{col(blk, key, 'zk_s', '{:.2f}')} | {col(blk, key, 'mpc_s', '{:.2f}')} |")
+emit("## Cost per round (seconds; one run at a time on this machine; the 10 clients are simulated in one "
+     "process, so client-side work is summed over all clients)\n")
+emit("| configuration | rounds | round total | local training | aggregation (server + clients' crypto) | "
+     "of which proofs (ZK) | of which MPC |")
+emit("|---|---|---|---|---|---|---|")
+for dfn in ("fedavg", "median", "krum", "full", "fullmpc"):
+    f = os.path.join(root, "cost", f"iid_none_{dfn}_s1.csv")
+    if os.path.exists(f):
+        rows = load(f)[1:] or load(f)                  # drop round 0 (start-up costs)
+        mean = lambda c: np.mean([num(r, c) for r in rows])
+        emit(f"| {dfn} | {len(rows)} | {mean('train_s') + mean('aggregate_s'):.2f} | {mean('train_s'):.2f} | "
+             f"{mean('aggregate_s'):.2f} | {mean('zk_s'):.2f} | {mean('mpc_s'):.2f} |")
 emit()
 
 gas = sorted(glob.glob(os.path.join(root, "chain", "*_gas.csv")))

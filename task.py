@@ -1,3 +1,4 @@
+import time
 import csv
 import logging
 import os
@@ -212,19 +213,24 @@ class Task:
                              'attack_on', 'malicious_included', 'rej_screen', 'rej_class',
                              'rej_collusion', 'rej_reputation', 'collusion_max_cos', 'rej_vss',
                              'bad_reveal_holders', 'round_discarded', 'server_alarms', 'privacy_breach',
-                             'model_alarms', 'rej_zk', 'zk_late_removed'])
+                             'model_alarms', 'rej_zk', 'zk_late_removed', 'train_s', 'aggregate_s',
+                             'secagg_s', 'zk_s', 'mpc_s'])
         client_test = self.global_args.get('client_test', True)
 
         for i in range(self.global_args['communication_round']):
             SCHEDULE['round'] = i
+            t_round = time.perf_counter()
             on = bool(malicious) and getattr(self.server, 'attack', 'none') != 'none' and attack_on(i)
             for client in self.client_pool:
                 client.train(epoch = i)
                 if client_test:
                     client.test(epoch = i)
                 client.sign_test(epoch = i)
+            t_train = time.perf_counter() - t_round
             self.server.receive_upload(self.client_pool)
+            t_agg0 = time.perf_counter()
             global_model = self.server.aggregate()
+            t_agg = time.perf_counter() - t_agg0
             board = getattr(self.server, 'board', None)
             if board is not None and hasattr(board, 'audit'):
                 board.audit(i)          # this round's beacon log agrees with the chain
@@ -291,7 +297,11 @@ class Task:
                                    else int(self.server.last_privacy_breach),
                                    ' '.join(map(str, getattr(self.server, 'last_model_alarms', []) or []))]
                                 + [' '.join(map(str, getattr(self.server, a, []) or [])) for a in
-                                   ('last_zk_rejected', 'last_zk_late')])
+                                   ('last_zk_rejected', 'last_zk_late')]
+                                + [f"{t_train:.3f}", f"{t_agg:.3f}",
+                                   f"{getattr(self.server, 'last_secagg_seconds', 0.0):.3f}",
+                                   f"{getattr(self.server, 'last_zk_seconds', 0.0):.3f}",
+                                   f"{getattr(self.server, 'last_mpc_seconds', 0.0):.3f}"])
                 f.flush()
         if writer:
             f.close()

@@ -6,8 +6,8 @@
 
 | attack | defence | n | final acc (%) | final ASR (%) | max ASR r≥3 (%) | attacker uploads in | honest rejections |
 |---|---|---|---|---|---|---|---|
-| none | fedavg | 2 | 63.1 ± 9.1 | – | – | – | 0 ± 0 |
-| none | median | 2 | 73.5 ± 1.4 | – | – | – | 0 ± 0 |
+| none | fedavg | 3 | 66.6 ± 4.1 | – | – | – | 0 ± 0 |
+| none | median | 3 | 70.0 ± 5.1 | – | – | – | 0 ± 0 |
 | none | krum | 3 | 72.2 ± 2.4 | – | – | – | 270 ± 0 |
 | none | full | 3 | 74.3 ± 1.4 | – | – | – | 12 ± 4 |
 | signflip | fedavg | 3 | 10.0 ± 0.0 | – | – | 90 ± 0 | 0 ± 0 |
@@ -20,7 +20,7 @@
 | labelflip | full | 3 | 73.4 ± 1.2 | – | – | 0 ± 0 | 0 ± 0 |
 | backdoor | fedavg | 2 | 74.5 ± 0.1 | 87.3 ± 0.9 | 87.5 ± 0.6 | 90 ± 0 | 0 ± 0 |
 | backdoor | median | 3 | 73.7 ± 1.2 | 4.0 ± 0.3 | 5.0 ± 0.3 | 90 ± 0 | 0 ± 0 |
-| backdoor | krum | 3 | 61.1 ± 16.8 | 1.3 ± 0.7 | 7.6 ± 0.8 | 0 ± 0 | 124 ± 79 |
+| backdoor | krum | 3 | 71.3 ± 2.5 | 2.1 ± 1.3 | 6.6 ± 1.5 | 0 ± 0 | 156 ± 34 |
 | backdoor | full | 3 | 73.4 ± 1.2 | 1.8 ± 0.3 | 3.8 ± 0.5 | 0 ± 0 | 0 ± 0 |
 
 ### non-IID (Dirichlet 0.5)
@@ -46,12 +46,12 @@
 
 ## Screening inside the committee MPC (non-IID)
 
-| attack | system | n | final acc (%) | final ASR (%) | attacker uploads in | honest rejections | MPC s/round |
-|---|---|---|---|---|---|---|---|
-| none | full, plaintext screening | 3 | 69.8 ± 0.8 | – | – | 33 ± 6 | – |
-| none | full, MPC screening | 3 | 70.3 ± 0.5 | – | – | 30 ± 6 | 0.00 ± 0.00 |
-| backdoor | full, plaintext screening | 3 | 67.0 ± 3.6 | 3.9 ± 2.6 | 7 ± 1 | 22 ± 2 | – |
-| backdoor | full, MPC screening | 3 | 68.1 ± 3.6 | 4.1 ± 1.9 | 8 ± 1 | 27 ± 4 | 0.00 ± 0.00 |
+| attack | system | n | final acc (%) | final ASR (%) | attacker uploads in | honest rejections |
+|---|---|---|---|---|---|---|
+| none | full, plaintext screening | 3 | 69.8 ± 0.8 | – | – | 33 ± 6 |
+| none | full, MPC screening | 3 | 70.3 ± 0.5 | – | – | 30 ± 6 |
+| backdoor | full, plaintext screening | 3 | 67.0 ± 3.6 | 3.9 ± 2.6 | 7 ± 1 | 22 ± 2 |
+| backdoor | full, MPC screening | 3 | 68.1 ± 3.6 | 4.1 ± 1.9 | 8 ± 1 | 27 ± 4 |
 
 ## Attacks on the protocol (full system, IID)
 
@@ -63,15 +63,10 @@
 | split_accepted | 3 | 8.4 ± 1.3 | 20 ± 0 | 0 ± 0 | 0 ± 0 | 20 ± 0 | 0 ± 0 | 0 ± 0 |
 | wrong_model | 3 | 71.6 ± 1.3 | 0 ± 0 | 0 ± 0 | 0 ± 0 | 0 ± 0 | 0 ± 0 | 20 ± 0 |
 
-## Cost per round (seconds, this machine, all clients simulated in one process)
+## Cost per round (seconds; one run at a time on this machine; the 10 clients are simulated in one process, so client-side work is summed over all clients)
 
-| configuration | n | round total | of which aggregation | of which proofs (ZK) | MPC |
-|---|---|---|---|---|---|
-| iid_none_fedavg | 2 | 0.00 ± 0.00 | 0.00 ± 0.00 | 0.00 ± 0.00 | 0.00 ± 0.00 |
-| iid_none_median | 2 | 0.00 ± 0.00 | 0.00 ± 0.00 | 0.00 ± 0.00 | 0.00 ± 0.00 |
-| iid_none_krum | 3 | 0.00 ± 0.00 | 0.00 ± 0.00 | 0.00 ± 0.00 | 0.00 ± 0.00 |
-| iid_none_full | 3 | 0.00 ± 0.00 | 0.00 ± 0.00 | 0.00 ± 0.00 | 0.00 ± 0.00 |
-| noniid_none_fullmpc | 3 | 0.00 ± 0.00 | 0.00 ± 0.00 | 0.00 ± 0.00 | 0.00 ± 0.00 |
+| configuration | rounds | round total | local training | aggregation (server + clients' crypto) | of which proofs (ZK) | of which MPC |
+|---|---|---|---|---|---|---|
 
 ## Gas on the local chain (full system, --onchain)
 
