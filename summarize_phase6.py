@@ -148,11 +148,13 @@ emit()
 gas = sorted(glob.glob(os.path.join(root, "chain", "*_gas.csv")))
 if gas:
     emit("## Gas on the local chain (full system, --onchain)\n")
-    emit("| operation | calls | mean gas |")
-    emit("|---|---|---|")
-    for r in load(gas[0]):
-        cells = list(r.values())
-        emit("| " + " | ".join(str(c) for c in cells) + " |")
+    rows = load(gas[0])
+    if rows:
+        cols = list(rows[0].keys())
+        emit("| " + " | ".join(c.replace("_", " ") for c in cols) + " |")
+        emit("|" + "---|" * len(cols))
+        for r in rows:
+            emit("| " + " | ".join(str(r[c]) for c in cols) + " |")
     emit()
 
 with open(os.path.join(root, "summary.md"), "w") as f:
