@@ -6,8 +6,8 @@
 
 | attack | defence | n | final acc (%) | final ASR (%) | max ASR r≥3 (%) | attacker uploads in | honest rejections |
 |---|---|---|---|---|---|---|---|
-| none | fedavg | 3 | 69.3 ± 2.4 | – | – | – | 0 ± 0 |
-| none | median | 3 | 71.9 ± 2.5 | – | – | – | 0 ± 0 |
+| none | fedavg | 3 | 74.3 ± 1.5 | – | – | – | 0 ± 0 |
+| none | median | 3 | 74.2 ± 1.5 | – | – | – | 0 ± 0 |
 | none | krum | 3 | 72.2 ± 2.4 | – | – | – | 270 ± 0 |
 | none | full | 3 | 74.3 ± 1.4 | – | – | – | 12 ± 4 |
 | signflip | fedavg | 3 | 10.0 ± 0.0 | – | – | 90 ± 0 | 0 ± 0 |
@@ -18,9 +18,9 @@
 | labelflip | median | 3 | 72.9 ± 1.0 | – | – | 90 ± 0 | 0 ± 0 |
 | labelflip | krum | 3 | 71.5 ± 2.3 | – | – | 0 ± 0 | 180 ± 0 |
 | labelflip | full | 3 | 73.4 ± 1.2 | – | – | 0 ± 0 | 0 ± 0 |
-| backdoor | fedavg | 2 | 74.5 ± 0.1 | 87.3 ± 0.9 | 87.5 ± 0.6 | 90 ± 0 | 0 ± 0 |
+| backdoor | fedavg | 3 | 74.0 ± 0.7 | 88.1 ± 1.4 | 88.3 ± 1.2 | 90 ± 0 | 0 ± 0 |
 | backdoor | median | 3 | 73.7 ± 1.2 | 4.0 ± 0.3 | 5.0 ± 0.3 | 90 ± 0 | 0 ± 0 |
-| backdoor | krum | 3 | 71.3 ± 2.5 | 2.1 ± 1.3 | 6.6 ± 1.5 | 0 ± 0 | 156 ± 34 |
+| backdoor | krum | 3 | 71.5 ± 2.3 | 1.8 ± 1.0 | 6.8 ± 1.3 | 0 ± 0 | 180 ± 0 |
 | backdoor | full | 3 | 73.4 ± 1.2 | 1.8 ± 0.3 | 3.8 ± 0.5 | 0 ± 0 | 0 ± 0 |
 
 ### non-IID (Dirichlet 0.5)
@@ -67,11 +67,16 @@
 
 | configuration | rounds | round total | local training | aggregation (server + clients' crypto) | of which proofs (ZK) | of which MPC |
 |---|---|---|---|---|---|---|
+| fedavg | 9 | 8.43 | 8.43 | 0.00 | 0.00 | 0.00 |
+| median | 9 | 8.41 | 8.41 | 0.00 | 0.00 | 0.00 |
+| krum | 9 | 8.45 | 8.45 | 0.00 | 0.00 | 0.00 |
+| full | 9 | 15.12 | 8.47 | 6.64 | 0.90 | 0.00 |
+| fullmpc | 9 | 27.27 | 8.47 | 18.80 | 0.00 | 13.67 |
 
 ## Gas on the local chain (full system, --onchain)
 
-| operation | calls | mean gas |
-|---|---|---|
+| operation | calls | mean gas | max gas |
+|---|---|---|---|
 | deploy | 1 | 2220311 | 2220311 |
 | register (per account) | 10 | 123736 | 139126 |
 | beacon postDeal | 25 | 61111 | 61131 |
