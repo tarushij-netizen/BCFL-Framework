@@ -99,6 +99,13 @@ def null_space_project(z, h, s, k):
     return z - s * (seen / size)[h]
 
 
+def malicious_threshold(n):
+    """Shamir threshold against a malicious server colluding with up to n_C < n/3 clients:
+    Bonawitz et al. (CCS 2017), Theorem 6.5, needs 2t > n + n_C. t = floor(2n/3) + 1 meets it
+    for every n_C < n/3 (n = 10, n_C = 3: t = 7, 2t = 14 > 13)."""
+    return 2 * n // 3 + 1
+
+
 # ---------------------------------------------------------------------------- one round
 class FieldSecAggRound:
     """One round among clients 0..n-1; share x-coordinate of client j is j + 1."""
@@ -109,7 +116,7 @@ class FieldSecAggRound:
         Nothing here can detect either (Phase 3, secaggVSS.py, can)."""
         self.faults = {k: set(v) for k, v in (faults or {}).items()}
         self.n, self.d = n, d
-        self.t = threshold or (n // 2 + 1)
+        self.t = threshold or malicious_threshold(n)
         if not 2 <= self.t <= n:
             raise ValueError(f"threshold {self.t} must be in [2, {n}]")
         self._sk, self.pk, self._b = {}, {}, {}
@@ -159,13 +166,13 @@ class FieldSecAggRound:
         for i in acc:
             total = (total + uploads[i]) % L
         for i in acc:
-            shares = dict(self.holder_reveal(h, "b", i) for h in holders if h != i)
+            shares = dict(self.holder_reveal(h, "b", i) for h in holders)     # incl. i's own share (as in Bonawitz)
             b_i = shamir_reconstruct(dict(list(shares.items())[:self.t]))
             if b_i >= 2 ** 256:      # b_i was drawn below 2^256: a wrong share was used
                 raise RuntimeError(f"rebuilt self-mask seed of client {i} is out of range")
             total = (total - prg_field(_seed_bytes(b_i), self.d, b"self")) % L
         for j in rejected:
-            shares = dict(self.holder_reveal(h, "sk", j) for h in holders if h != j)
+            shares = dict(self.holder_reveal(h, "sk", j) for h in holders)
             sk_j = shamir_reconstruct(dict(list(shares.items())[:self.t]))
             if pow(G, sk_j, P) != self.pk[j]:
                 raise RuntimeError(f"reconstructed key of client {j} does not match its public key")

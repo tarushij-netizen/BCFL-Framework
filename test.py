@@ -50,6 +50,9 @@ if __name__=="__main__":
     parser.add_argument('--server-attack', default='none',
                         choices=['none', 'split_accepted', 'drop_deal', 'forge_complaint', 'fake_accept', 'wrong_model'],
                         help="test attacker: a malicious server (colluding with the --num-malicious clients)")
+    parser.add_argument('--secagg-threshold', type=int, default=None,
+                        help="--secagg hardened: Shamir threshold t for the mask shares (default floor(2n/3)+1, "
+                             "Bonawitz et al.'s bound 2t > n + n_C against a malicious server; n = 10: t = 7)")
     parser.add_argument('--no-vss', action='store_true',
                         help="--secagg hardened without Phase 3 (plain Shamir shares instead of Feldman VSS)")
     parser.add_argument('--class-check', action='store_true',
@@ -131,7 +134,7 @@ if __name__=="__main__":
                           'class_check': args.class_check, 'class_mad': args.class_mad,
                           'secagg': args.secagg, 'c1_attack': args.c1_attack, 'secagg_vss': not args.no_vss,
                           'server_checks': not args.no_server_checks, 'server_attack': args.server_attack,
-                          'secagg_zk': not args.no_zk,
+                          'secagg_zk': not args.no_zk, 'secagg_threshold': args.secagg_threshold,
                           'collusion_check': args.collusion_check,
                           'collusion_threshold': args.collusion_threshold,
                           'dump_screening': args.dump_screening, 'screening': args.screening}

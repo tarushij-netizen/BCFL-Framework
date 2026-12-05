@@ -16,6 +16,13 @@ logger = logging.getLogger(__name__)
 p = project.load(project_path="chainEnv",name="chainServer")
 p.load_config()
 from brownie.project.chainServer import *
+import os as _os
+if _os.environ.get("BCFL_CHAIN_PORT"):       # several runs at once (run_phase6.py): one local chain each
+    try:
+        from brownie._config import CONFIG as _CONFIG
+        _CONFIG.networks["development"].setdefault("cmd_settings", {})["port"] = int(_os.environ["BCFL_CHAIN_PORT"])
+    except ImportError:
+        pass
 network.connect('development')
 #SimpleStorage.deploy({'from':accounts[0]})
 server_accounts = accounts[0]

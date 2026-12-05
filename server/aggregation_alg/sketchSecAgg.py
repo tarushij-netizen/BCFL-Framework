@@ -518,7 +518,7 @@ class sketchSecAggAggregator(_PoolMixin, ServerAggregator):
                                      kind == "secagg_deal" and r == rnd and a == v)
         elif self.server_attack == "forge_complaint":
             fake = Identity()                       # the server has no honest holder's key
-            others = [j for j in range(n) if j != v][: self.secagg_threshold or (n // 2 + 1)]
+            others = [j for j in range(n) if j != v][: self.secagg_threshold or sf.malicious_threshold(n)]
             for j in others:                        # complaints "from" t holders against honest client v
                 self.relay.post("secagg_complaint", rnd, j, (j, v), None,
                                 fake.sign_post("secagg_complaint", rnd, j, (j, v), None))

@@ -89,9 +89,10 @@ check("two different accepted sets signed by the server are caught as a conflict
 N, DM = 10, 300
 
 
-def rounds(attack, checks, n_rounds=2, screening="plain", sign_flip=False):
+def rounds(attack, checks, n_rounds=2, screening="plain", sign_flip=False, threshold=None):
     ag = sk.sketchSecAggAggregator(sketch_dim=16, secagg="hardened", reputation=True, class_check=False,
-                                   screening=screening, server_checks=checks, server_attack=attack)
+                                   screening=screening, server_checks=checks, server_attack=attack,
+                                   secagg_threshold=threshold)
     ag.malicious = [0, 1, 2]
     ag.set_global_model({"w": np.zeros(DM)})
     rr = np.random.default_rng(5)
@@ -117,9 +118,13 @@ res, ag = rounds("none", True)
 check("honest server, Phase 4 on: rounds complete, no alarms, every client accepts the model",
       all(r["alarms"] == 0 and r["sum"] is True and not r["model_alarms"] and not r["wrong"] for r in res), f"{res}")
 
+res, _ = rounds("split_accepted", False, threshold=N // 2 + 1)
+check("split accepted set, Phase 4 OFF, t = 6 (below Bonawitz's bound): the server and the 3 colluding clients "
+      "rebuild both secrets of an honest client and recover its individual update",
+      all(r["breach"] is True for r in res), f"{res}")
 res, _ = rounds("split_accepted", False)
-check("split accepted set, Phase 4 OFF: the server and the 3 colluding clients rebuild both secrets of an "
-      "honest client and recover its individual update", all(r["breach"] is True for r in res), f"{res}")
+check("split accepted set, Phase 4 OFF, t = 7 (2t > n + n_C): too few shares of one kind; no breach",
+      all(r["breach"] is False for r in res), f"{res}")
 res, _ = rounds("split_accepted", True)
 check("split accepted set, Phase 4 ON: the holders shown the other set refuse; no breach; round stopped",
       all(r["breach"] is False and r["alarms"] > 0 and r["sum"] is False for r in res), f"{res}")

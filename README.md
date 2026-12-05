@@ -110,7 +110,9 @@ python test_phase2.py
 (`server/aggregation_alg/secaggVSS.py`): shares travel in encrypted boxes, holders complain about
 bad shares on the board, a client that does not answer is left out of the round, and every share
 revealed at unmasking is checked before use (a wrong one is dropped and its holder named).
-`--no-vss` is the Phase 1 round; `--c1-attack badshare|badreveal` attacks it. `python test_phase3.py`,
+The Shamir threshold is t = floor(2n/3) + 1 (7 of 10), Bonawitz et al.'s bound 2t > n + n_C against a
+malicious server with n_C < n/3 corrupted clients; every holder, the client itself included, reveals its share
+(`--secagg-threshold` to change t). `--no-vss` is the Phase 1 round; `--c1-attack badshare|badreveal` attacks it. `python test_phase3.py`,
 `./run_phase3.sh`.
 
 ### C1 Phase 4: malicious server

@@ -32,8 +32,11 @@ Phase 3 protocol (per round; all public posts go to the round's board, chainfl/b
     client (that would unmask its individual update): such posts are refused and also visible.
     The server needs t valid shares per secret; rebuilt sk_j is checked against pk_j.
 
-Security assumptions as in Bonawitz et al. (CCS 2017), with t = n//2 + 1: the server plus the
-corrupted clients hold fewer than t shares of any honest client's secret. C_0 = b_i * B is
+Security assumptions as in Bonawitz et al. (CCS 2017), Theorem 6.5, with a malicious server and up
+to n_C < n/3 corrupted clients: 2t > n + n_C, met by t = floor(2n/3) + 1 (secaggField.malicious_threshold;
+n = 10: t = 7). Then the server plus the corrupted clients hold fewer than t shares of any honest
+client's secret even if the server could split the honest holders between two accepted sets; Phase 4's
+on-chain anchors stop such a split as well (defence in depth). C_0 = b_i * B is
 public; b_i is a fresh uniform scalar, so it stays hidden under the discrete-log assumption.
 Not yet covered here (Phase 4): a malicious server that shows different clients different
 views of the round, and signatures on posts.
@@ -176,7 +179,7 @@ class VSSSecAggRound:
         self.n, self.d, self.board, self.rnd = n, d, board, rnd
         self.ids = identities
         self.alarms = []                        # EquivocationErrors raised by clients that refused
-        self.t = threshold or (n // 2 + 1)
+        self.t = threshold or sf.malicious_threshold(n)
         if not 2 <= self.t <= n:
             raise ValueError(f"threshold {self.t} must be in [2, {n}]")
         self.keys = channel_keys or {i: KeyPair() for i in range(n)}     # long-term box keys
@@ -335,10 +338,8 @@ class VSSSecAggRound:
             qual = qualified_clients(view, self.rnd, self.n, self.t)
             rejected = [i for i in qual if i not in acc]
             for kind, clients in (("b", sorted(acc)), ("sk", rejected)):
-                for i in clients:
-                    if i == j:
-                        continue
-                    sh = self.holder_share(j, i)
+                for i in clients:              # i's own share too, as in Bonawitz et al.: with t = 7 of
+                    sh = self.holder_share(j, i)    # 10, the 9 others alone fall short if 3 cheat
                     if sh is None:
                         continue
                     y = sh[0] if kind == "sk" else sh[1]
