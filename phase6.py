@@ -131,7 +131,7 @@ def main():
         # every run gets its own chain port (a finished run's anvil can take a moment to exit; a new
         # run on the same port would attach to it), and runs start a few seconds apart (anvil
         # launches that all start at once can time out)
-        port = 9000 + 7 * (started[0] % 500)
+        port = 20000 + 7 * (started[0] % 500)
         started[0] += 1
         if started[0] > 1:
             time.sleep(5)
