@@ -1,0 +1,16 @@
+{
+  "name": "bcfl-zk",
+  "private": true,
+  "description": "C2 circuits (circom 2) and Groth16 tooling for the BCFL thesis",
+  "scripts": {},
+  "dependencies": {
+    "circomlib": "^2.0.5",
+    "circomlibjs": "^0.1.7",
+    "snarkjs": "^0.7.5"
+  },
+  "devDependencies": {
+    "ethers": "^6.13.4",
+    "ganache": "^7.9.2",
+    "solc": "^0.8.21"
+  }
+}

@@ -8,3 +8,11 @@ node_modules/
 .brownie/
 results/
 crypto/bcfl_crypto/target/
+
+# C2 zk: node modules, phase-1 files and scratch (zkeys, vkeys, verifiers, wasm, transcript are kept)
+!zk/build/
+zk/node_modules/
+zk/build/ptau/
+zk/build/proofs/
+zk/build/*_r1cs.json
+zk/build/ceremony.log
