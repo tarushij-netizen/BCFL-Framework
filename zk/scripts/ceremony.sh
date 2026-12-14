@@ -19,7 +19,8 @@ POW=16
 MEMBERS=5
 BEACON=${1:-$(head -c 32 /dev/urandom | od -An -tx1 | tr -d " \n")}
 T=$B/ceremony_transcript.txt
-mkdir -p $B/ptau $B/keys contracts/verifiers
+V=../chainEnv/contracts/c2/verifiers
+mkdir -p $B/ptau $B/keys $V
 : > $T
 ent () { head -c 64 /dev/urandom | od -An -tx1 | tr -d " \n"; }
 
@@ -48,8 +49,8 @@ for c in join upload update claim; do
   rm -f ${K}_*.zkey
   $SNARK zkey export verificationkey $K.zkey ${K}_vkey.json
   NAME="$(echo ${c:0:1} | tr a-z A-Z)${c:1}Verifier"
-  $SNARK zkey export solidityverifier $K.zkey contracts/verifiers/$NAME.sol
-  sed -i.bak "s/contract Groth16Verifier/contract $NAME/" contracts/verifiers/$NAME.sol && rm contracts/verifiers/$NAME.sol.bak
+  $SNARK zkey export solidityverifier $K.zkey $V/$NAME.sol
+  sed -i.bak "s/contract Groth16Verifier/contract $NAME/" $V/$NAME.sol && rm $V/$NAME.sol.bak
 done
 echo "beacon: $BEACON" | tee -a $T
 echo "ceremony done"

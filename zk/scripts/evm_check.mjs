@@ -17,7 +17,7 @@ const name = c => c[0].toUpperCase() + c.slice(1) + "Verifier";
 
 const sources = {};
 for (const c of circuits)
-  sources[`${name(c)}.sol`] = { content: fs.readFileSync(path.join(ZK, "contracts", "verifiers", `${name(c)}.sol`), "utf8") };
+  sources[`${name(c)}.sol`] = { content: fs.readFileSync(path.join(ZK, "..", "chainEnv", "contracts", "c2", "verifiers", `${name(c)}.sol`), "utf8") };
 const out = JSON.parse(solc.compile(JSON.stringify({
   language: "Solidity", sources,
   settings: { optimizer: { enabled: true, runs: 200 }, outputSelection: { "*": { "*": ["abi", "evm.bytecode.object"] } } },

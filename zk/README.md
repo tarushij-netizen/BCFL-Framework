@@ -73,7 +73,7 @@ member runs the same `contribute` command on its own machine.
 
 - `circuits/`: `lib.circom` (Merkle, Low248, DivConst, RepStep, VerdictLookup, Tier), `join`, `upload`, `update`, `claim`
 - `build/`: r1cs, wasm witness generators, `keys/*.zkey` and `*_vkey.json` from the ceremony
-- `contracts/verifiers/*Verifier.sol`: on-chain verifiers (Phase 2 calls them from the ledger)
+- `../chainEnv/contracts/c2/verifiers/*Verifier.sol`: on-chain verifiers (written by the ceremony into the Brownie project; AnonLedger calls them)
 - `scripts/`:
   - `build.sh`: compile the circuits
   - `ceremony.sh`: run the setup
@@ -107,3 +107,62 @@ The threat model states these assumptions:
 - The committee has an honest majority (n = 5, at most 2 corrupt).
 - With 10 clients, the anonymity set is at most 10, and revealing the tier makes it smaller.
   Phase 5 measures this.
+
+---
+
+# Phase 2: the ledger (`chainEnv/contracts/c2/AnonLedger.sol`)
+
+AnonLedger replaces ReputationLedger and the link escrow. It keeps the C1 bulletin board (`RoundBoard.sol`, unchanged) and checks every reputation step with the Phase 1 verifiers.
+
+| step | who sends it | what the contract checks |
+|---|---|---|
+| `register(idc)` | registration account | exact stake; builds the member leaf P(2, idc, regRound) itself, so probation counts from the true round |
+| `join` | relayer | member root known, join nullifier unused, join proof (rep = initRep, epoch = now) |
+| `submitUploads(round, …)` | server | open round, state root known, nullifier unused this round, upload proof with signal = keccak(uploadHash) mod p |
+| `closeRound` | server | fixes the uploads (C1 commit-first), opens the next round |
+| `postVerdictRoot(round, root, verdicts)` | committee member | round closed, one vote per member, one verdict byte per upload. Final when `threshold` members (a majority, enforced in the constructor) post the same root. The server cannot post verdicts. |
+| `update` | relayer | epoch final, state nullifier unused, update proof against the epoch's E final roots |
+| `exit(…, recipient)` | relayer | as update, with isExit = 1. The stake goes back to `recipient` if exitOk, otherwise to the pool. The spent state can never be updated again. |
+| `fund(epoch)` | anyone | adds to that epoch's pool |
+| `claim(epoch, …, recipient)` | relayer | accepted during epochs [e+V, e+V+claimWindow), claim nullifier unused, claim proof. Weight = tierWeight[tier] × work. |
+| `withdraw(epoch, claimNullifier)` | anyone | after the claim window: pays pool × weight / total weight to the bound recipient, O(1) per claim |
+| `rollover(epoch)` | anyone | after the withdraw window: the unpaid remainder moves to the current pool |
+
+Notes on the design:
+
+- **Every past root stays valid.** Leaves are never removed and every use of a leaf is guarded by a nullifier, so a proof built a moment ago is not invalidated by another client's insert.
+- **Clients rebuild verdict trees themselves.** Each member's vote carries the verdict list. A client builds the tree from a list that gives the final root.
+- **Poseidon on chain** is poseidon-solidity 0.0.5 (MIT), with the same constants as circomlib.
+
+`chainfl/anonledger.py` is the Python side:
+- deploy
+- `ChainView`, which rebuilds the member, state and verdict trees from events only
+- `AnonClient`, one per wallet
+- server and committee helpers
+
+`test_c2_p2.py` runs on Anvil through Brownie. It has 53 checks over 25 rounds and 6 clients (honest, attacker, sleeper, late joiner), including:
+- 2 malicious committee members voting a fake root
+- a server trying to post verdicts or relay a moved proof
+- replayed nullifiers, skipped updates, early claims and payouts
+- exit with and without refund
+- a second ledger for the reward timeline
+
+Gas (Anvil, solc 0.8.21, istanbul):
+
+| operation | gas |
+|---|---|
+| register | 574k |
+| join | 940k |
+| upload (per upload) | 304k |
+| closeRound | 55k |
+| postVerdictRoot | 86k |
+| update | 1.00M |
+| exit | 398k |
+| claim | 373k |
+| withdraw | 107k |
+
+Update and join are dominated by the 16-level Poseidon insert (about 40k per hash through the library call).
+
+Still in the threat model as assumptions, not fixed here:
+- The server can censor (leave out) uploads. That is liveness, not integrity: it cannot forge or change any.
+- Members are not paid for gas.
