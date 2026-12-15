@@ -53,6 +53,12 @@ What this simulation does and does not do
   poisoned update (gap 3); "nullspace" adds the poison only in directions the sketch it expects
   cannot see (gap 2), and reports its sketch honestly.
 - The sketch itself leaks some information; inference_attacks.py --sketch-dims measures it.
+- C2 (anonymous clients, `anon` = chainfl.anonsystem.AnonSystem, set by Task with --onchain): the
+  hardened round runs on the round's slots (participants sorted by their round nullifier), with
+  per-round signing and box keys bound on chain to each upload proof. The server holds no
+  reputation: each upload proves a tier (0 = screened, not aggregated; 1..3 = aggregated, weight =
+  the tier's middle reputation), and the verdict of every slot (passed all checks or not) goes to
+  the chain as the committee's verdict root; clients update their own reputation from it.
 """
 import hashlib
 import logging
@@ -282,6 +288,12 @@ class sketchSecAggAggregator(_PoolMixin, ServerAggregator):
         self.last_screen_rejected = []
         self.last_rep_excluded = []
         self.dump_screening = dump_screening   # directory: save each round's screening inputs/verdicts
+        self.anon = None             # C2: AnonSystem (Task sets it with --onchain)
+        self.anon_slots = None       # C2: this round's RoundSlots
+        self._tiers = None
+        self.last_checks_accepted = []   # slots that passed every check this round (= C2 verdicts)
+        self.last_link_rejected = []     # C2: slots whose MPC tag did not match their chain link commitment
+        self.link_cheat = None
         self.k = sketch_dim
         self.similarity_threshold = similarity_threshold
         self.magnitude_ratio = magnitude_ratio
@@ -345,7 +357,14 @@ class sketchSecAggAggregator(_PoolMixin, ServerAggregator):
         self.last_collusion_rejected = [i for i in accepted if coll_flag[i]]
         accepted = [i for i in accepted if not coll_flag[i]]
         self.last_rep_excluded = []
-        if self.reputation is not None:
+        self.last_checks_accepted = list(accepted)
+        if self.anon is not None:
+            # C2: the reputation rule runs on the clients' side (update proofs); here only the tier
+            # each upload proved: tier 0 (rep < tau or on probation) is screened, not aggregated
+            eligible = [i for i in accepted if self._tiers[i] >= 1]
+            self.last_rep_excluded = [i for i in accepted if i not in eligible]
+            accepted = eligible
+        elif self.reputation is not None:
             self.reputation.update({i: (i in accepted) for i in range(n)})
             eligible = self.reputation.eligible(accepted)
             self.last_rep_excluded = [i for i in accepted if i not in eligible]
@@ -356,8 +375,11 @@ class sketchSecAggAggregator(_PoolMixin, ServerAggregator):
         return accepted, sims, ratios
 
     def _collusion_public(self, n, absent=frozenset()):
-        """Public inputs of the collusion check: who is judged, and whether it runs this round."""
+        """Public inputs of the collusion check: who is judged, and whether it runs this round.
+        C2 (MPC link mode): who is judged is decided inside the MPC by secret tag."""
         self._coll_rounds += 1
+        if self.mpc is not None and self.mpc.link:
+            return [False] * n, self._coll_rounds >= self.collusion_window
         judged = [i not in absent and self._ages.get(i, 0) >= self.collusion_window for i in range(n)]
         active = self._coll_rounds >= self.collusion_window and sum(judged) >= self.collusion_group
         return judged, active
@@ -402,10 +424,20 @@ class sketchSecAggAggregator(_PoolMixin, ServerAggregator):
         present = [i not in absent for i in range(n)]
         zr = getattr(self, "_zk_round", None)
         mus = [zr.mpc_masks(i) if (zr is not None and present[i] and i in zr._sec) else [0, 0] for i in range(n)]
-        outs = self.mpc.begin(sketch_ints, q_ints, weights, present, mus if self.mpc.zk else None)
+        links = None
+        if self.mpc.link:                                # C2: each client inputs its own tag and rho
+            sl = self.anon_slots
+            links = [[sl.tags[i], sl.rhos[i]] if present[i] else [0, 0] for i in range(n)]
+            links = self._link_inputs(links)
+        outs = self.mpc.begin(sketch_ints, q_ints, weights, present, mus if self.mpc.zk else None, links)
         valid = None
         if self.mpc.zk and self._zk_hook is not None:
             valid = self._zk_hook(outs)
+            absent = set(absent) | self._zk_invalid
+        if self.mpc.link:
+            lk = self._link_check(outs, present)
+            valid = [(present[i] if valid is None else valid[i]) and lk[i] for i in range(n)]
+            self._zk_invalid |= {i for i in range(n) if present[i] and not lk[i]}
             absent = set(absent) | self._zk_invalid
         judged, active = self._collusion_public(n, absent) if self.collusion_check else ([False] * n, False)
         s_ok, c_ok, flag = self.mpc.finish(judged, active, valid)
@@ -478,19 +510,32 @@ class sketchSecAggAggregator(_PoolMixin, ServerAggregator):
 
     def _ensure_phase4(self, n):
         """Identities, registry and the relayed board (Phase 4). Plain board when hardened mode
-        runs without VSS (Phase 1)."""
+        runs without VSS (Phase 1). C2: the clients' keys are the round's keys (_anon_round_keys)."""
+        if self.anon is not None and not self.secagg_vss:
+            raise ValueError("C2 (--onchain) needs VSS (the round keys are registered with the relayed board)")
         if self.relay is not None or not self.secagg_vss:
+            if self.relay is not None and self.anon is not None:
+                self._anon_round_keys()
             return
         from chainfl.relay import RelayBoard, Registry
         from secure.signing import Identity
         members = list(self.beacon.members)
-        self._ids = {"client": {i: Identity() for i in range(n)},
-                     "member": {m: Identity() for m in members}, "server": Identity()}
+        clients = {} if self.anon is not None else {i: Identity() for i in range(n)}
+        self._ids = {"client": clients, "member": {m: Identity() for m in members}, "server": Identity()}
         reg = Registry({i: k.pk for i, k in self._ids["client"].items()},
                        {m: k.pk for m, k in self._ids["member"].items()}, self._ids["server"].pk)
         self.relay = RelayBoard(self.board, reg, verify=self.server_checks)
         self.beacon.board = self.relay
         self.beacon.ids = self._ids["member"]
+        if self.anon is not None:
+            self._anon_round_keys()
+
+    def _anon_round_keys(self):
+        """C2: this round's client signing keys and box keys, one per slot (bound on chain)."""
+        slots = self.anon_slots
+        self._ids["client"] = dict(slots.ids)
+        self.relay.registry.set_round_clients(self.round, {s: k.pk for s, k in slots.ids.items()})
+        self._box_keys = dict(slots.boxes)
 
     def _server_post(self, kind, rnd, key, value):
         sig = self._ids["server"].sign_post(kind, rnd, "server", key, value)
@@ -564,6 +609,18 @@ class sketchSecAggAggregator(_PoolMixin, ServerAggregator):
                     if not self._zk_holder_memo[key]:
                         raise EquivocationError(("client", j), rnd, "outcome",
                                                 f"accepted client {i} has no valid proof")
+            lko = post.get("link")
+            if lko is not None:                         # C2: tag check, attested, against the chain
+                dl = hashlib.sha256(b"bcfl-link|" + canon(lko)).digest()
+                attl = {m for a, (k, m), v in view.entries("verdict_attest", rnd) if k == "link" and a == m and v == dl}
+                if len(attl) < t:
+                    raise EquivocationError(("client", j), rnd, "outcome",
+                                            f"MPC link outputs attested by {len(attl)} members, need {t}")
+                links = self.anon_slots.links           # public: each slot's linkCommit on chain
+                bad = [i for i in post["accepted"] if int(lko[i]) != int(links[i])]
+                if bad:
+                    raise EquivocationError(("client", j), rnd, "outcome",
+                                            f"accepted slots {bad} gave the MPC a tag their upload proof does not bind")
             if not set(post["accepted"]) <= ok:
                 raise EquivocationError(("client", j), rnd, "outcome",
                                         f"accepted set has clients the screening rejected: "
@@ -630,6 +687,22 @@ class sketchSecAggAggregator(_PoolMixin, ServerAggregator):
         self._attest_total = None
 
     def deliver_global(self, agg, n):
+        if self.anon is None:
+            return self._deliver_global(agg, n)
+        order = self.anon_slots.order                # C2: the round ran on slots
+        saved = getattr(self, "malicious", [])
+        self.malicious = [s for s, c in enumerate(order) if c in set(saved)]
+        try:
+            out = self._deliver_global(agg, len(order))
+        finally:
+            self.malicious = saved
+        res = [agg] * n
+        for s, c in enumerate(order):
+            res[c] = out[s]
+        self.last_model_alarms = sorted(order[s] for s in self.last_model_alarms)
+        return res
+
+    def _deliver_global(self, agg, n):
         """Phase 4: the server sends each client the global model; each client checks it against
         the anchored hash (and, with MPC screening, that the posted sum passes the public sum
         check against the committee-attested total). Returns the model each client ends up with
@@ -704,11 +777,27 @@ class sketchSecAggAggregator(_PoolMixin, ServerAggregator):
         weights = None if self.reputation is None else [self.reputation.get(i) for i in range(n)]
 
         if self.secagg == "hardened":
-            profiles = [self._profile(m, w_key, b_key, n_cls) if self.class_check else None for m in models]
-            mean_update, accepted, sims, ratios = self._hardened_round(models, keys, ref, d, n, weights,
-                                                                        profiles, (h, s))
-            agg = self._finish_round(mean_update, accepted, sims, ratios, models, keys, ref, n, None)
-            self._post_aggregate(agg, keys, mean_update is not None)
+            saved_mal = getattr(self, "malicious", [])
+            if self.anon is not None:                   # C2: the round runs on slots
+                slots = self.anon_slots
+                if slots is None or slots.rnd != self.round:
+                    raise RuntimeError(f"round {self.round}: no C2 round slots (AnonSystem.begin_round)")
+                if slots.n != n:
+                    raise RuntimeError(f"round {self.round}: {slots.n} uploads for {n} clients")
+                models = [models[c] for c in slots.order]
+                weights = self.anon.weights(slots)
+                self._tiers = list(slots.tiers)
+                self.malicious = [sl for sl, c in enumerate(slots.order) if c in set(saved_mal)]
+            try:
+                profiles = [self._profile(m, w_key, b_key, n_cls) if self.class_check else None for m in models]
+                mean_update, accepted, sims, ratios = self._hardened_round(models, keys, ref, d, n, weights,
+                                                                            profiles, (h, s))
+                agg = self._finish_round(mean_update, accepted, sims, ratios, models, keys, ref, n, None)
+                self._post_aggregate(agg, keys, mean_update is not None)
+            finally:
+                self.malicious = saved_mal
+            if self.anon is not None:
+                self._anon_report(self.anon_slots.order)
             return agg
 
         # client side (each client computes its own package from its own update)
@@ -734,6 +823,12 @@ class sketchSecAggAggregator(_PoolMixin, ServerAggregator):
             logger.info(f"[sketchSecAgg] round {self.round}: DH secure aggregation {self.last_secagg_seconds:.2f}s "
                         f"(n={n}, d={d}, threshold {dh_round.t})")
         return self._finish_round(mean_update, accepted, sims, ratios, models, keys, ref, n, None)
+
+    def _anon_report(self, order):
+        """C2: the round's lists are per slot; for the results (simulation only) say which client."""
+        for a in ("rejected_last_round", "last_screen_rejected", "last_head_rejected", "last_collusion_rejected",
+                  "last_rep_excluded", "last_vss_rejected", "last_zk_rejected", "last_zk_late", "last_link_rejected"):
+            setattr(self, a, sorted(order[s] for s in (getattr(self, a, None) or [])))
 
     def _profile(self, m, w_key, b_key, n_cls):
         dw = (_to_numpy(m[w_key]) - _to_numpy(self.reference_model[w_key])).reshape(n_cls, -1)
@@ -763,6 +858,10 @@ class sketchSecAggAggregator(_PoolMixin, ServerAggregator):
         return r / (r.sum() + 1e-12)
 
     def _ensure_mpc(self, n, c):
+        if self.anon is not None and self.collusion_check and self.screening != "mpc":
+            raise ValueError("C2 (--onchain): the collusion check links a client's rounds by its secret tag "
+                             "inside the committee MPC; use --screening mpc (plaintext screening cannot link "
+                             "anonymous slots, and mpc-check would compare against a slot-indexed history)")
         if self.mpc is None and self.screening in ("mpc", "mpc-check"):
             from mpc.screen_mpc import MPCScreening
             self.mpc = MPCScreening(n, self.k, c, self.collusion_window if self.collusion_check else 0,
@@ -770,7 +869,31 @@ class sketchSecAggAggregator(_PoolMixin, ServerAggregator):
                                     self.collusion_threshold, self.collusion_group,
                                     parties=self.beacon_n,
                                     observers=len(self.beacon.members) if self.relay is not None else 0,
-                                    zk=self.secagg_zk).start()
+                                    zk=self.secagg_zk, link=self.anon is not None).start()
+
+    def _link_inputs(self, links):
+        """C2 test hook: what each slot hands the MPC as [tag, rho] (honest: its own)."""
+        cheat = getattr(self, "link_cheat", None)       # {slot: (tag, rho)} set by a test
+        if cheat:
+            links = [list(cheat.get(i, v)) for i, v in enumerate(links)]
+        return links
+
+    def _link_check(self, outs, present):
+        """C2: h = Poseidon(8, tag, rho) revealed by the MPC must equal the linkCommit of the slot's
+        upload proof on chain; the committee members attest what they received. A mismatch: the
+        client gave the MPC another tag than the one bound to its secret -> not valid this round."""
+        sl = self.anon_slots
+        h = outs["link"]
+        ok = [bool(present[i]) and int(h[i]) == int(sl.links[i]) for i in range(len(h))]
+        self.last_link_rejected = [i for i in range(len(h)) if present[i] and not ok[i]]
+        self._link_outs = [int(x) for x in h]
+        if self.relay is not None:
+            from secure.signing import canon
+            for o, m in enumerate(self.beacon.members):
+                seen = self.mpc.last_observed_zk[o]["link"]
+                dig = hashlib.sha256(b"bcfl-link|" + canon([int(x) for x in seen])).digest()
+                self._member_post("verdict_attest", self.round, m, ("link", m), dig)
+        return ok
 
     def _zk_mpc_hook(self, zr, outs, present, sketches, rnd):
         """Between the MPC's inputs and its screening: committee members attest what the MPC
@@ -824,6 +947,7 @@ class sketchSecAggAggregator(_PoolMixin, ServerAggregator):
     def _abort_round(self, rnd, alarms, t0, why):
         """Phase 4: honest parties refused to go on; nothing from this round is used."""
         self.last_alarms = [str(a) for a in alarms]
+        self.last_checks_accepted = None         # C2: a void round, no verdicts
         self.alarm_rounds += 1
         self._aborted.add(rnd)
         if self.mpc is not None:
@@ -845,6 +969,9 @@ class sketchSecAggAggregator(_PoolMixin, ServerAggregator):
         self._ensure_phase4(n)
         rnd = self.round
         self.last_alarms, self.last_privacy_breach = [], None
+        self.last_checks_accepted = []
+        self.last_link_rejected = []
+        self._link_outs = None
         self._zk_outs, self._zk_round = None, None
         board = self.relay if self.relay is not None else self.board
         faults = self._share_faults(n)
@@ -974,6 +1101,8 @@ class sketchSecAggAggregator(_PoolMixin, ServerAggregator):
                     "verdicts": None if bits is None else [int(b) for b in bits]}
             if getattr(self, "_zk_outs", None) is not None:
                 post["zk"] = self._zk_outs
+            if getattr(self, "_link_outs", None) is not None:
+                post["link"] = self._link_outs
             if bits is not None:                        # committee members attest what they received
                 for o, m in enumerate(self.beacon.members):
                     seen = [int(x) for x in self.mpc.last_observed[o]]
@@ -1101,9 +1230,13 @@ class sketchSecAggAggregator(_PoolMixin, ServerAggregator):
                 extra += f", collusion check: {self.last_collusion_rejected}"
             if self.reputation is not None:
                 extra += f", low reputation: {self.last_rep_excluded}"
+            if self.anon is not None:
+                extra += f", tier 0: {self.last_rep_excluded}"
+                if self.last_link_rejected:
+                    extra += f", tag mismatch: {self.last_link_rejected}"
             extra += ")"
-            print(f"[sketchSecAgg] round {self.round}: rejected clients (0-based index) "
-                  f"{self.rejected_last_round}{extra}")
+            who = "slots (this round's order)" if self.anon is not None else "clients (0-based index)"
+            print(f"[sketchSecAgg] round {self.round}: rejected {who} {self.rejected_last_round}{extra}")
 
         from .robustAgg import _unflatten_like
         if mean_update is None:

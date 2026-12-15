@@ -7,8 +7,9 @@ itself applies its verdicts and proves every step with a Groth16 proof:
 
   register  contract stores member leaf P(2, P(1, sk), regRound), takes the stake
   join      first state S = P(3, sk, initRep, e0, regRound, salt, acc = 0)      (join.circom)
-  upload    per round: nullifier N_r = low248(P(5, sk, r)), rep >= tauAgg, tier,
-            probation, link commitment for the MPC collusion check               (upload.circom)
+  upload    per round: nullifier N_r = low248(P(5, sk, r)), tier (0 = screened but not
+            aggregated: rep < tauAgg or on probation), link commitment for the
+            MPC collusion check                                                  (upload.circom)
   update    end of epoch e: apply the verdicts of N_r for every round of e,
             publish S_{e+1} (acc = rounds accepted in e); or exit (stake back
             if rep >= exitTau)                                                   (update.circom)
@@ -69,8 +70,12 @@ def join_nullifier(sk):
     return poseidon(T_JOIN, sk)
 
 
+TAG_BITS = 60
+
+
 def collusion_tag(sk):
-    return poseidon(T_TAG, sk)
+    """low60(P(7, sk)): the secret tag the MPC links one client's rounds by."""
+    return poseidon(T_TAG, sk) & ((1 << TAG_BITS) - 1)
 
 
 def link_commit(tag, rho):
@@ -108,6 +113,15 @@ def rep_epoch(r, verdicts):
 
 def tier(rep, thr1, thr2):
     return 1 + int(rep >= thr1) + int(rep >= thr2)
+
+
+def upload_tier(rep, reg_round, rnd, params):
+    """Tier an upload proves: 0 = screened, not aggregated (rep < tauAgg, or on probation);
+    1..3 = aggregated. params: tauAgg, probation, thr1, thr2."""
+    eligible = reg_round == 0 or rnd >= reg_round + params["probation"]
+    if not eligible or rep < params["tauAgg"]:
+        return 0
+    return tier(rep, params["thr1"], params["thr2"])
 
 
 # --------------------------------------------------------------------------- trees
@@ -248,7 +262,7 @@ class Wallet:
                "linkCommit": link_commit(collusion_tag(self.sk), rho),
                "tauAgg": params["tauAgg"], "probation": params["probation"],
                "thr1": params["thr1"], "thr2": params["thr2"],
-               "tier": tier(st["rep"], params["thr1"], params["thr2"]),
+               "tier": upload_tier(st["rep"], self.reg_round, rnd, params),
                "sk": self.sk, "rep": st["rep"], "regRound": self.reg_round, "salt": st["salt"],
                "acc": st["acc"], "stateIndex": st["index"], "statePath": states.path(st["index"]), "rho": rho}
         return inp, rho

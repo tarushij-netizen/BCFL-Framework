@@ -28,6 +28,8 @@ import numpy as np
 
 FRAC_BITS = 24
 _HERE = os.path.dirname(os.path.abspath(__file__))
+# C2 (link=True): the MPC computes Poseidon over the BN254 scalar field, so it runs in that field
+BN254_R = 21888242871839275222246405745257275088548364400416034343698204186575808495617
 
 
 @contextmanager
@@ -56,9 +58,12 @@ def _load_client_lib(root):
 class MPCScreening:
     def __init__(self, n, k, c, window, sim, mag, class_mad, coll_thr, group,
                  parties=5, root=None, port=None, party_port=None, binary="malicious-shamir-party.x",
-                 log_dir=None, observers=0, zk=False):
+                 log_dir=None, observers=0, zk=False, link=False):
         """observers (Phase 4): number of committee observer clients that receive the same
-        authenticated outputs as the coordinator (normally one per committee member)."""
+        authenticated outputs as the coordinator (normally one per committee member).
+        link (C2): the inputs are anonymous slots; each client also inputs its collusion tag and
+        rho, the MPC reveals h = Poseidon(8, tag, rho) for the chain check, and the collusion
+        check links rounds by tag inside the MPC (BN254 field)."""
         self.n, self.k, self.c, self.window = n, k, c, window
         self.parties = parties
         self.root = os.path.abspath(root or os.environ.get("BCFL_MPSPDZ", ""))
@@ -70,8 +75,9 @@ class MPCScreening:
         self.binary = binary
         self.args = [str(n), str(k), str(c), str(window), repr(float(sim)), repr(float(mag)),
                      repr(float(class_mad)), repr(float(coll_thr)), str(int(group)), str(int(observers)),
-                     str(int(bool(zk)))]
+                     str(int(bool(zk))), str(int(bool(link)))]
         self.zk = bool(zk)
+        self.link = bool(link)
         self.stage = None           # None | "begun" (waiting for pub2) | "decided" (waiting for the accepted set)
         self.observers = int(observers)
         self.last_observed = []     # what each observer received in the last decide / sum_accepted
@@ -88,9 +94,14 @@ class MPCScreening:
         dst = os.path.join(self.root, "Programs", "Source", "bcfl_screen.mpc")
         if not os.path.exists(dst) or open(src).read() != open(dst).read():
             shutil.copy(src, dst)
+        consts = os.path.join(os.path.dirname(_HERE), "secure", "poseidon_constants.json")
+        cdst = os.path.join(self.root, "Programs", "Source", "bcfl_poseidon.json")
+        if not os.path.exists(cdst) or open(consts).read() != open(cdst).read():
+            shutil.copy(consts, cdst)
         sch = os.path.join(self.root, "Programs", "Schedules", self.prog + ".sch")
         if not os.path.exists(sch) or os.path.getmtime(sch) < os.path.getmtime(dst):
-            subprocess.run([sys.executable, "compile.py", "-M", "-F", "128", "bcfl_screen"] + self.args,
+            field = "254" if self.link else "128"
+            subprocess.run([sys.executable, "compile.py", "-M", "-F", field, "bcfl_screen"] + self.args,
                            cwd=self.root, check=True, stdout=subprocess.DEVNULL)
 
     def _certs(self):
@@ -130,7 +141,8 @@ class MPCScreening:
             out = open(os.path.join(self.log_dir, f"party{p}.log"), "w")
             self.procs.append(subprocess.Popen(
                 [f"./{self.binary}", "-N", str(self.parties), "-p", str(p), "-pn", str(self.party_port),
-                 "-h", "localhost", self.prog], cwd=self.root, stdout=out, stderr=subprocess.STDOUT))
+                 "-h", "localhost"] + (["-P", str(BN254_R)] if self.link else []) + [self.prog],
+                cwd=self.root, stdout=out, stderr=subprocess.STDOUT))
         self._wait_for_parties()
         hosts = ["localhost"] * self.parties
         with _cwd(self.root):
@@ -186,13 +198,15 @@ class MPCScreening:
     def prime(self):
         return int(self.coord.domain.modulus)
 
-    def begin(self, sketches_int, q_int, weights, present=None, mus=None):
+    def begin(self, sketches_int, q_int, weights, present=None, mus=None, links=None):
         """Inputs of one round. sketches_int: n x k signed ints (24 fractional bits); q_int: n x c
         squared class-row norms (48 fractional bits); weights: public reputation weights (or None);
-        present: clients in this round's qualified set; mus: n x 2 masks (Phase 5, zk=True).
+        present: clients in this round's qualified set; mus: n x 2 masks (Phase 5, zk=True);
+        links: n x 2 [tag, rho] (C2, link=True).
         With zk, returns what the MPC drew and computed for the binding: {"coef": K+C ints,
-        "V1": [n], "V2": [n], "in_range": [n]} (V mod p), as the coordinator received it; each
-        observer's copy is in self.last_observed_zk."""
+        "V1": [n], "V2": [n], "in_range": [n]} (V mod p), as the coordinator received it; with
+        link also "link": [n] values h = Poseidon(8, tag, rho); each observer's copy is in
+        self.last_observed_zk."""
         self._t0 = time.perf_counter()
         n = self.n
         self._present = [True] * n if present is None else [bool(p) for p in present]
@@ -209,19 +223,27 @@ class MPCScreening:
                 vals += [int(x) for x in q_int[i]]
             if self.zk:
                 vals += [int(m) for m in mus[i]]
+            if self.link:
+                vals += [int(v) for v in links[i]]
             self.clients[i].send_private_inputs(vals)
         self.stage = "begun"
-        if not self.zk:
+        if not self.zk and not self.link:
             return None
-        cnt = self.k + self.c + 3 * n
+        nzk = (self.k + self.c + 3 * n) if self.zk else 0
+        cnt = nzk + (n if self.link else 0)
         p = self.prime
 
         def parse(out):
-            coef = [int(v) % p for v in out[:self.k + self.c]]
-            rest = out[self.k + self.c:]
-            return {"coef": coef, "V1": [int(rest[3 * i]) % p for i in range(n)],
-                    "V2": [int(rest[3 * i + 1]) % p for i in range(n)],
-                    "in_range": [int(rest[3 * i + 2]) % p == 1 for i in range(n)]}
+            res = {}
+            if self.zk:
+                coef = [int(v) % p for v in out[:self.k + self.c]]
+                rest = out[self.k + self.c:nzk]
+                res = {"coef": coef, "V1": [int(rest[3 * i]) % p for i in range(n)],
+                       "V2": [int(rest[3 * i + 1]) % p for i in range(n)],
+                       "in_range": [int(rest[3 * i + 2]) % p == 1 for i in range(n)]}
+            if self.link:
+                res["link"] = [int(v) % p for v in out[nzk:nzk + n]]
+            return res
         res = parse(self.coord.receive_outputs(cnt))
         self.last_observed_zk = [parse(o.receive_outputs(cnt)) for o in self.obs]
         return res

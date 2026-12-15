@@ -11,6 +11,8 @@
 # Here the five members run one after the other on one machine; in a deployment each member
 # runs its `contribute` step on its own machine and passes the file on (same commands).
 # Usage (from zk/):  bash scripts/ceremony.sh [beacon_hex]
+# CIRCUITS="upload" bash scripts/ceremony.sh   redoes phase 2 of the listed circuits only (needs
+# build/ptau/final.ptau from the first run; the transcript is appended to)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 SNARK="node node_modules/snarkjs/build/cli.cjs"
@@ -21,7 +23,7 @@ BEACON=${1:-$(head -c 32 /dev/urandom | od -An -tx1 | tr -d " \n")}
 T=$B/ceremony_transcript.txt
 V=../chainEnv/contracts/c2/verifiers
 mkdir -p $B/ptau $B/keys $V
-: > $T
+[ -n "${CIRCUITS:-}" ] || : > $T
 ent () { head -c 64 /dev/urandom | od -An -tx1 | tr -d " \n"; }
 
 if [ ! -f $B/ptau/final.ptau ]; then
@@ -37,7 +39,7 @@ if [ ! -f $B/ptau/final.ptau ]; then
   rm -f $B/ptau/pot_*.ptau
 fi
 
-for c in join upload update claim; do
+for c in ${CIRCUITS:-join upload update claim}; do
   K=$B/keys/$c
   $SNARK groth16 setup $B/$c.r1cs $B/ptau/final.ptau ${K}_0.zkey
   for m in $(seq 1 $MEMBERS); do

@@ -45,9 +45,13 @@ def connect():
     global _project
     from brownie import network, project
     if _project is None:
-        _project = project.load(project_path=os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-                                                         "chainEnv"), name="chainServer")
-        _project.load_config()
+        loaded = project.get_loaded_projects()        # training runs: chainfl/interact.py loaded it already
+        if loaded:
+            _project = loaded[0]
+        else:
+            _project = project.load(project_path=os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                                                             "chainEnv"), name="chainServer")
+            _project.load_config()
     if not network.is_connected():
         if os.environ.get("BCFL_CHAIN_PORT"):
             from brownie._config import CONFIG
@@ -167,7 +171,10 @@ def close_round(ledger, server, rnd):
 
 
 def verdict_root(view, rnd, verdicts):
-    """The root a committee member posts: tree over the round's recorded uploads."""
+    """The root a committee member posts: tree over the round's recorded uploads. verdicts=None
+    voids the round (empty tree: every upload absent, nothing changes)."""
+    if verdicts is None:
+        return Z.VerdictTree({}).root, b""
     ups = view.uploads.get(rnd, [])
     assert set(verdicts) == set(ups), "need exactly one verdict per recorded upload"
     tree = Z.VerdictTree({n: verdicts[n] for n in ups})

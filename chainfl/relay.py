@@ -47,15 +47,27 @@ def role_of(kind, author):
 
 
 class Registry:
-    """Public keys: {'client': {i: pk}, 'member': {m: pk}, 'server': pk}."""
+    """Public keys: {'client': {i: pk}, 'member': {m: pk}, 'server': pk}.
+
+    C2 (anonymous clients): client keys are per round. set_round_clients(rnd, {slot: pk}) registers
+    the round's signing keys, each bound on chain to an upload proof (chainfl/anonsystem.py); a
+    client post of round rnd is then checked against that round's key for its slot only."""
 
     def __init__(self, clients=None, members=None, server=None):
         self.keys = {"client": dict(clients or {}), "member": dict(members or {}), "server": server}
+        self.round_clients = {}
 
-    def pk(self, kind, author):
+    def set_round_clients(self, rnd, keys):
+        if rnd in self.round_clients:
+            raise ValueError(f"round {rnd}: client keys already registered")
+        self.round_clients[rnd] = dict(keys)
+
+    def pk(self, kind, author, rnd=None):
         role = role_of(kind, author)
         if role == "server":
             return self.keys["server"]
+        if role == "client" and rnd is not None and rnd in self.round_clients:
+            return self.round_clients[rnd].get(author)
         return self.keys[role].get(author)
 
 
@@ -145,7 +157,7 @@ class RelayBoard:
         hit = self._vcache.get(key)
         if hit is not None and hit[0] is v and hit[1] is k:
             return hit[2]
-        ok = verify_post(self.registry.pk(kind, a), kind, rnd, a, k, v, sg)
+        ok = verify_post(self.registry.pk(kind, a, rnd), kind, rnd, a, k, v, sg)
         self._vcache[key] = (v, k, ok)
         return ok
 

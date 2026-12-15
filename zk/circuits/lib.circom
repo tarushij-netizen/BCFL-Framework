@@ -15,7 +15,8 @@ pragma circom 2.1.6;
  *   T_SN     4   state nullifier          SN    = P(4, sk, epoch)            (one update per epoch)
  *   T_UP     5   upload nullifier         N_r   = low248(P(5, sk, round))    (pseudonym of round r)
  *   T_JOIN   6   join nullifier           JN    = P(6, sk)
- *   T_TAG    7   collusion tag            tag   = P(7, sk)                   (only inside the MPC)
+ *   T_TAG    7   collusion tag            tag   = low60(P(7, sk))            (only inside the MPC; 60 bits
+ *                so the MPC can compare tags with 64-bit secret comparisons)
  *   T_LINK   8   tag commitment           LC    = P(8, tag, rho)
  *   T_VLEAF  9   verdict-tree leaf        P(9, key, verdict)
  *   T_CLAIM 10   reward-claim nullifier   CN    = P(10, sk, epoch)
@@ -67,6 +68,17 @@ template Low248() {
     b.in <== in;
     component n = Bits2Num(248);
     for (var i = 0; i < 248; i++) n.in[i] <== b.out[i];
+    out <== n.out;
+}
+
+// Low 60 bits of a field element (canonical decomposition, as Low248).
+template Low60() {
+    signal input in;
+    signal output out;
+    component b = Num2Bits_strict();
+    b.in <== in;
+    component n = Bits2Num(60);
+    for (var i = 0; i < 60; i++) n.in[i] <== b.out[i];
     out <== n.out;
 }
 

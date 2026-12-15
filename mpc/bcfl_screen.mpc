@@ -35,11 +35,23 @@
 # the same relations hold for the update it committed to; the coordinator reports which proofs
 # verify (valid) and only those clients are screened.
 #
-# Public inputs per round:  pub1 = [continue, winv[N], present[N]]  (before the inputs)
-#                           pub2 = [coll_active, lo, hi, judged[N], valid[N]]  (after them)
+# C2 (LINK=1, anonymous clients): the N inputs are the round's slots, and slots mean nothing from
+# one round to the next. Each client also inputs its collusion tag (60 bits, the same every round)
+# and the rho of its upload proof. The MPC computes h = Poseidon(8, tag, rho) and reveals it with the
+# ZK outputs; it must equal the linkCommit the client's upload proof put on chain, so the tag is the
+# one bound to the client's secret (the coordinator reports a mismatch as not valid). The collusion
+# check then links rounds by tag, inside the MPC: for each of the last W-1 rounds it keeps the slots'
+# tags and the round's cosine matrix (secret), matches this round's slots to that round's by secret
+# tag equality, and sums the matched cosines; "judged" (seen with a valid tag in every one of the
+# last W-1 rounds) is computed inside too, so neither the table of tags nor any match is revealed.
+# Needs the BN254 scalar field (Poseidon): compile with -F 254, run the parties with -P <BN254 r>.
 #
-# Compile:  ./compile.py -F 128 bcfl_screen N K C W SIM MAG CMAD CTHR GROUP OBS ZK
-#   C = 0 disables the class check, W = 0 disables the collusion check.
+# Public inputs per round:  pub1 = [continue, winv[N], present[N]]  (before the inputs)
+#                           pub2 = [coll_active, lo, hi, judged[N], valid[N]]  (after them;
+#                                   judged is ignored with LINK=1)
+#
+# Compile:  ./compile.py -F 128 bcfl_screen N K C W SIM MAG CMAD CTHR GROUP OBS ZK LINK
+#   C = 0 disables the class check, W = 0 disables the collusion check; LINK=1: -F 254.
 
 from Compiler import mpc_math
 
@@ -48,7 +60,9 @@ N, K, C, W = int(args[0]), int(args[1]), int(args[2]), int(args[3])
 SIM, MAG, CMAD, CTHR, GROUP = float(args[4]), float(args[5]), float(args[6]), float(args[7]), int(args[8])
 OBS = int(args[9]) if len(args) > 9 else 0
 ZK = int(args[10]) if len(args) > 10 else 0
-NIN = K + C + (2 if ZK else 0)
+LINK = int(args[11]) if len(args) > 11 else 0
+NIN = K + C + (2 if ZK else 0) + (2 if LINK else 0)
+OFF_LINK = K + C + (2 if ZK else 0)
 F = 24
 sfix.set_precision(F, 56)
 cfix.set_precision(F, 56)
@@ -117,6 +131,28 @@ def absv(x):
     return x - 2 * neg * x
 
 
+if LINK:
+    import json
+    _P = json.load(open("Programs/Source/bcfl_poseidon.json"))      # = secure/poseidon_constants.json
+    _T = 4
+    _PC = [int(x) for x in _P["C"][str(_T)]]
+    _PM = [[int(x) for x in r] for r in _P["M"][str(_T)]]
+    _RF, _RP = 8, 56
+
+
+def poseidon3(a, b, c):
+    """Poseidon(a, b, c) over BN254 (circomlib parameters, t = 4), elementwise on sint vectors."""
+    st = [sint(0, size=a.size), a, b, c]
+    for r in range(_RF + _RP):
+        st = [x + cint(_PC[r * _T + i]) for i, x in enumerate(st)]
+        if r < _RF // 2 or r >= _RF // 2 + _RP:
+            st = [x * x * x * x * x for x in st]
+        else:
+            st[0] = st[0] * st[0] * st[0] * st[0] * st[0]
+        st = [sum(st[j] * cint(_PM[i][j]) for j in range(_T)) for i in range(_T)]
+    return st[0]
+
+
 listen_for_clients(PORT)
 for _ in range(N + 1 + OBS):
     accept_client_connection(PORT)
@@ -127,6 +163,14 @@ rounds_done = MemValue(regint(0))
 raw = sint.Matrix(N, K)
 prof = sint.Matrix(N, max(C, 1))
 mus = sint.Matrix(N, 2)
+linkin = sint.Matrix(N, 2)                   # LINK: tag, rho
+PASTN = max(W - 1, 1)
+past_tags = sint.Matrix(PASTN, N)            # LINK: the last W-1 rounds' slot tags (0 = no valid slot)
+past_valid = sint.Matrix(PASTN, N)
+past_g = sfix.Matrix(PASTN, N * N)
+past_tags.assign_all(0)
+past_valid.assign_all(0)
+past_g.assign_all(0)
 BIG = cfix(2 ** 20)          # above any sketch coordinate, norm or profile distance
 
 
@@ -153,6 +197,8 @@ def _round():
                     prof[i].assign_vector(sint.concat(x[K:K + C]))
                 if ZK:
                     mus[i].assign_vector(sint.concat(x[K + C:K + C + 2]))
+                if LINK:
+                    linkin[i].assign_vector(sint.concat(x[OFF_LINK:OFF_LINK + 2]))
 
             @else_
             def _():
@@ -161,13 +207,16 @@ def _round():
                     prof[i].assign_all(0)
                 if ZK:
                     mus[i].assign_all(0)
+                if LINK:
+                    linkin[i].assign_all(0)
 
+        # inputs are fixed: now draw the coefficients, so no client could have chosen its
+        # inputs (or masks) knowing them
+        outz = []
         if ZK:
-            # inputs are fixed: now draw the coefficients, so no client could have chosen its
-            # inputs (or masks) knowing them
             coef = [sint.get_random_int(40) for _ in range(K + C)]
             cc = [c_.reveal() for c_ in coef]
-            outz = list(coef)
+            outz += list(coef)
             for i in range(N):
                 s_ = raw[i].get_vector()
                 v1 = sum(cc[t] * s_[t] for t in range(K)) + mus[i][0]
@@ -179,6 +228,14 @@ def _round():
                 if C:
                     ok = ok * (((q_ >= 0) * (q_ < 2 ** 58)).sum() == C)
                 outz += [v1, v2, ok]
+        if LINK:
+            tg, rh = sint.Array(N), sint.Array(N)
+            for i in range(N):
+                tg[i] = linkin[i][0]
+                rh[i] = linkin[i][1]
+            hv = poseidon3(sint(8, size=N), tg.get_vector(), rh.get_vector())
+            outz += [hv[i] for i in range(N)]
+        if ZK or LINK:
             sint.reveal_to_clients(coord, outz)
 
         pub2 = regint.read_from_socket(regint(COORD), 3 + 2 * N)
@@ -226,7 +283,60 @@ def _round():
 
         # ---- collusion check: pairwise cosine of centred sketches, averaged over W rounds
         coll_flag = [sint(0)] * N
-        if W:
+        if W and LINK:
+            # rounds linked by secret tag: this round's cosines plus, for each of the last W-1
+            # rounds, the cosine of the matched slots (E: this round's slot i has that round's slot
+            # s's tag); judged = matched with a valid tag in every one of those rounds
+            U = []
+            for i in range(N):
+                c = (V[i] - m) * pres[i]
+                inv = 1 / (mpc_math.sqrt(dot(c, c)) + cfix(EPS))
+                U.append(c * inv)
+            g = [sfix(0)] * (N * N)
+            for i in range(N):
+                for j in range(i + 1, N):
+                    g[i * N + j] = g[j * N + i] = dot(U[i], U[j])
+            tags = [linkin[i][0] * pres[i] for i in range(N)]
+            tot = list(g)
+            jud = [sint(0) + pres[i] for i in range(N)]
+            A, B = sint.Array(N * N), sint.Array(N * N)
+            for i in range(N):
+                for s_ in range(N):
+                    A[i * N + s_] = tags[i]
+            for p in range(W - 1):
+                pt, pv = past_tags[p], past_valid[p]
+                for i in range(N):
+                    for s_ in range(N):
+                        B[i * N + s_] = pt[s_]
+                EQ = sint.Array(N * N)
+                EQ.assign_vector(sint(0, size=N * N) + (A.get_vector() == B.get_vector()))
+                E = []
+                for i in range(N):
+                    E.append(EQ.get_vector(i * N, N) * pv.get_vector() * pres[i])
+                pg = past_g[p]
+                rows = [sum(pg.get_vector(s_ * N, N) * E[i][s_] for s_ in range(N)) for i in range(N)]
+                for i in range(N):
+                    jud[i] = jud[i] * sum(E[i][s_] for s_ in range(N))
+                    for j in range(N):
+                        if j != i:
+                            tot[i * N + j] = tot[i * N + j] + (rows[i] * E[j]).sum()
+            avg = sfix.concat(tot) * cfix(1.0 / W)
+            above = avg > cfix(CTHR)
+            flags = []
+            for i in range(N):
+                partners = sum(above[i * N + j] * jud[j] for j in range(N) if j != i)
+                flags.append(coll_active * jud[i] * (partners >= GROUP - 1))
+            coll_flag = flags
+            if W > 1:
+                slot_ = rounds_done % (W - 1)
+                ta, va = sint.Array(N), sint.Array(N)
+                for i in range(N):
+                    ta[i] = tags[i]
+                    va[i] = sint(0) + pres[i]
+                past_tags[slot_].assign_vector(ta.get_vector())
+                past_valid[slot_].assign_vector(va.get_vector())
+                past_g[slot_].assign_vector(sfix.concat(g))
+        elif W:
             U = []
             for i in range(N):
                 c = (V[i] - m) * pres[i]             # absent: zero row, cosine 0 with everyone

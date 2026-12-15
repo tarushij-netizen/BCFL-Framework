@@ -28,8 +28,9 @@ interface IClaimVerifier {
  *   register  stake + identity commitment idc; the contract builds the member leaf
  *             P(2, idc, regRound) itself, so regRound (probation) is the true round
  *   join      first state with rep = initRep                                   (join proof)
- *   uploads   the server relays each upload with its proof: current-epoch state, rep >= tauAgg,
- *             probation, round nullifier, tier; one upload per nullifier per round (upload proof)
+ *   uploads   the server relays each upload with its proof: current-epoch state, round nullifier,
+ *             tier (0 = screened only: rep < tauAgg or on probation; 1..3 = aggregated, by weight);
+ *             one upload per nullifier per round (upload proof)
  *   verdicts  per round, the committee's verdict-tree root; final when `threshold` members
  *             (a majority) post the same root -- the server cannot post or change verdicts
  *   update    after an epoch is final: next state with every verdict of the epoch applied
@@ -58,9 +59,9 @@ contract AnonLedger is RoundBoard {
     struct Params {
         uint256 stake;           // wei per account
         uint256 initRep;         // reputation of a new account
-        uint256 tauAgg;          // minimum reputation to upload (C3 gate)
-        uint256 probation;       // rounds a late account waits before uploading
-        uint256 thr1;            // upload tiers: 1 + [rep >= thr1] + [rep >= thr2]
+        uint256 tauAgg;          // minimum reputation to be aggregated (C3); below it: tier 0
+        uint256 probation;       // rounds a late account is screened but not aggregated (tier 0)
+        uint256 thr1;            // upload tiers: [rep >= tauAgg] + [rep >= thr1] + [rep >= thr2]
         uint256 thr2;
         uint256 rewardTau;       // minimum reputation through the vesting period
         uint256 rt1;             // reward tiers
@@ -142,7 +143,8 @@ contract AnonLedger is RoundBoard {
         require(_params.initRep <= SCALE && _params.tauAgg <= SCALE && _params.thr1 <= SCALE && _params.thr2 <= SCALE
                 && _params.rewardTau <= SCALE && _params.rt1 <= SCALE && _params.rt2 <= SCALE && _params.exitTau <= SCALE,
                 "threshold above 1.0");
-        require(_params.thr1 <= _params.thr2 && _params.rt1 <= _params.rt2, "tier thresholds out of order");
+        require(_params.tauAgg <= _params.thr1 && _params.thr1 <= _params.thr2 && _params.rt1 <= _params.rt2,
+                "tier thresholds out of order");
         require(_params.claimWindow > 0 && _params.withdrawWindow > 0, "empty window");
         require(_params.probation < 2 ** 31, "probation too long");
         params = _params;
@@ -260,7 +262,9 @@ contract AnonLedger is RoundBoard {
         require(!verdictFinal[round], "verdicts final");
         require(!votedVerdict[round][msg.sender], "already voted");
         require(root != 0 && root < P, "bad root");
-        require(verdicts.length == uploadCount[round], "one verdict per upload");
+        // an empty list voids the round (e.g. it was stopped by honest parties): every upload is
+        // absent from the tree, so no reputation changes
+        require(verdicts.length == uploadCount[round] || verdicts.length == 0, "one verdict per upload");
         for (uint256 i = 0; i < verdicts.length; i++) {
             require(verdicts[i] == 0x01 || verdicts[i] == 0x02, "verdict must be 1 or 2");
         }

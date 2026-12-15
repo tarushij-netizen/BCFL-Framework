@@ -151,7 +151,14 @@ for i in (0, 1, 2):
     up_ok.append(g.witness_ok("upload", inp))
 check("upload: clients above tauAgg upload in round 20", all(up_ok))
 inp, _ = W[4].upload_input(states, 17, 1, AGG)
-check("upload: late account right after probation (round 17)", g.witness_ok("upload", inp))
+check("upload: late account right after probation (round 17), aggregated", g.witness_ok("upload", inp)
+      and inp["tier"] >= 1, f"tier {inp['tier']}")
+inp, _ = W[4].upload_input(states, 16, 1, AGG)
+check("upload: late account on probation (round 16) uploads with tier 0 (screened only)",
+      g.witness_ok("upload", inp) and inp["tier"] == 0)
+inp, _ = W[3].upload_input(states, 20, 1, AGG)
+check(f"upload: sleeper below tauAgg (rep {W[3].states[4]['rep'] / 1e6:.3f}) uploads with tier 0, so it can recover",
+      g.witness_ok("upload", inp) and inp["tier"] == 0)
 cl = W[0].claim_input(states, 0, REWARD, 99)
 check("claim: honest account, reward of epoch 0 (states after epochs 0, 1, 2)", g.witness_ok("claim", cl),
       f"tier {cl['tier']}")
@@ -211,16 +218,14 @@ inp, _ = W[2].upload_input(states, 20, 1, AGG)
 inp.update(rep=st3["rep"], salt=st3["salt"], acc=st3["acc"], stateIndex=st3["index"], statePath=states.path(st3["index"]))
 bad("upload in epoch 4 with a stale (epoch-3) state", "upload", inp)
 
-# 6 reputation gate: sleeper after its rejections (rep < 0.6)
+# 6 reputation gate: sleeper after its rejections (rep < 0.6) claims to be aggregated
 rep3 = W[3].states[4]["rep"]
 inp, _ = W[3].upload_input(states, 20, 1, AGG)
-inp["tier"] = 1
-bad(f"upload below tauAgg (sleeper, rep {rep3 / 1e6:.3f})", "upload", inp)
+bad(f"upload below tauAgg claiming tier 1 (sleeper, rep {rep3 / 1e6:.3f})", "upload", dict(inp, tier=1))
 
 # 7 probation
-st = W[4].states[3]
 inp, _ = W[4].upload_input(states, 16, 1, AGG)
-bad("upload during probation (registered round 12, round 16)", "upload", inp)
+bad("upload during probation claiming tier 2 (registered round 12, round 16)", "upload", dict(inp, tier=2))
 
 # 8 wrong pseudonym / tier / link commitment
 inp, _ = W[0].upload_input(states, 20, 1, AGG)

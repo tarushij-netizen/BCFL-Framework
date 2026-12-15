@@ -284,8 +284,9 @@ class ZKRound:
                                 self._ctx(i, T)):
             return False
         _, g, H = zk.generators(1)
+        # without the class check the MPC has no class input (c2 empty): only the mask relation
         lhs = rt.msm([int(ci) % L for ci in c2] + [1, (-(outs["V2"][i] + kap2 * p)) % L],
-                     list(com["C_q"]) + [com["C_mu"][1], g])
+                     list(com["C_q"])[:len(c2)] + [com["C_mu"][1], g])
         return lhs == rt.mul(H, prf["R2"])
 
     def set_round_params(self, seed, hs):

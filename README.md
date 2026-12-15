@@ -105,6 +105,21 @@ export BCFL_MPSPDZ=~/MP-SPDZ
 python test_phase2.py
 ```
 
+### C2 (hardened): anonymous reputation and rewards
+With `--onchain` (needs `--aggregator repsketch --secagg hardened`) nobody holds the link between a
+client's rounds: not the server, not the committee, not the chain. Each client keeps its reputation
+as a hiding commitment on `AnonLedger` (`chainEnv/contracts/c2/`) and proves every step with a
+Groth16 proof (`zk/circuits`: join, upload, epoch update/exit, reward claim). Every round runs on
+fresh per-round signing and box keys, bound on chain to the upload proof; the slot order is the
+order of the round nullifiers. The server sees only each upload's tier (0 = screened, not
+aggregated; 1-3 = aggregated, weighted), the committee posts each round's verdict root, and the
+collusion check links a client's rounds by a secret tag inside the committee MPC
+(`--screening mpc`, BN254 field). Rewards vest over 3 epochs and are paid by tier x accepted
+rounds; stakes come back on exit only with good reputation. Details, parameters, gas and the trusted
+setup: `zk/README.md`. Tests: `python test_c2_p1.py` (circuits), `python test_c2_p2.py` (ledger,
+Anvil), `python test_c2_p3.py` (hardened round on slots), `python test_c2_p3c.py` (MPC collusion
+check by tag; needs BCFL_MPSPDZ).
+
 ### C1 Phase 3: verifiable mask shares (Feldman VSS)
 `--secagg hardened` shares each client's mask key and self-mask seed with Feldman VSS
 (`server/aggregation_alg/secaggVSS.py`): shares travel in encrypted boxes, holders complain about
@@ -118,7 +133,7 @@ malicious server with n_C < n/3 corrupted clients; every holder, the client itse
 ### C1 Phase 4: malicious server
 With `--secagg hardened` every board post is signed (Ed25519, `secure/signing.py`), and the server
 anchors a digest of what it relayed at four points of the round (on chain with `--onchain`:
-`ReputationLedger.postAnchor`). Each client, holder and committee member checks its own view
+`AnonLedger.postAnchor`). Each client, holder and committee member checks its own view
 against the anchor before uploading, revealing or accepting the new global model
 (`chainfl/relay.py`). With `--screening mpc` the committee members receive the verdicts and the
 accepted-sketch total from the MPC themselves and attest them; holders reveal only for an accepted

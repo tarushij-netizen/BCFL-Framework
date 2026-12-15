@@ -12,7 +12,7 @@ reputation binding).
 | circuit | proves | constraints | public inputs | prove (s) | verifyProof gas |
 |---|---|---|---|---|---|
 | `join` | registered account → first state, rep = initRep, regRound from the member leaf | 3,569 | 5 | 0.8 | 244,748 |
-| `upload` | current-epoch state, rep ≥ τ_agg, tier, probation, round nullifier, MPC link commitment, signal binding | 5,721 | 11 | 0.8 | 285,530 |
+| `upload` | current-epoch state, tier (0 if rep < τ_agg or on probation: screened, not aggregated), round nullifier, MPC link commitment, signal binding | 6,238 | 11 | 0.8 | 285,530 |
 | `update` | applies every verdict of the epoch (present / absent via sorted verdict tree), next state, or exit with `exitOk` | 35,074 | 13 | 3.8 | 300,808 |
 | `claim` | states after e .. e+V−1 all ≥ τ_reward (vesting), tier, work = accepted rounds ≥ 1 | 13,257 | 9 | 1.6 | 271,572 |
 
@@ -56,6 +56,17 @@ and a client cannot hide a rejection by "proving absence".
 The contract supplies the thresholds as public inputs: τ_agg, tier thresholds, probation, initRep,
 τ_reward, exit τ.
 
+### Tier 0 (changed in Phase 3)
+
+The first version of `upload` refused any client with rep < τ_agg, and any client on probation.
+That broke C3: a client below τ_agg could never upload again, so its reputation could never recover.
+Two false rejections (0.75 → 0.375 → 0.19) were enough to lock an honest client out for good.
+
+The circuit now proves tier = eligible × ([rep ≥ τ_agg] + [rep ≥ thr1] + [rep ≥ thr2]), where
+eligible = 0 while the client is on probation. A tier-0 upload is screened and gets a verdict, so the
+reputation moves as in C3, but it is not aggregated. Only the upload circuit's phase 2 was redone,
+on the same powers of tau (appended to the transcript).
+
 ## Trusted setup (`scripts/ceremony.sh`)
 
 The Groth16 setup is a multi-party ceremony among the 5 committee members:
@@ -82,7 +93,7 @@ member runs the same `contribute` command on its own machine.
   - `vectors.mjs`: Poseidon test vectors
 - `../secure/poseidon.py`: Poseidon identical to circomlib
 - `../chainfl/zkstate.py`: client wallet, trees, rule and circuit inputs (the Python mirror)
-- `../test_c2_p1.py`: 51 checks in six sections:
+- `../test_c2_p1.py`: 53 checks in six sections:
   - Python reference
   - honest clients
   - 23 cheating attempts
@@ -96,7 +107,7 @@ member runs the same `contribute` command on its own machine.
 cd zk && npm install            # snarkjs, circomlib, circomlibjs, solc, ganache, ethers
 bash scripts/build.sh           # only if a circuit changes (needs circom 2.2.2), then:
 bash scripts/ceremony.sh        # new keys (about 1 h on 2 cores)
-cd .. && python test_c2_p1.py   # expects 51/51
+cd .. && python test_c2_p1.py   # expects 53/53
 ```
 
 ## Assumptions
@@ -140,7 +151,7 @@ Notes on the design:
 - `AnonClient`, one per wallet
 - server and committee helpers
 
-`test_c2_p2.py` runs on Anvil through Brownie. It has 53 checks over 25 rounds and 6 clients (honest, attacker, sleeper, late joiner), including:
+`test_c2_p2.py` runs on Anvil through Brownie. It has 54 checks over 25 rounds and 6 clients (honest, attacker, sleeper, late joiner), including:
 - 2 malicious committee members voting a fake root
 - a server trying to post verdicts or relay a moved proof
 - replayed nullifiers, skipped updates, early claims and payouts
@@ -166,3 +177,56 @@ Update and join are dominated by the 16-level Poseidon insert (about 40k per has
 Still in the threat model as assumptions, not fixed here:
 - The server can censor (leave out) uploads. That is liveness, not integrity: it cannot forge or change any.
 - Members are not paid for gas.
+
+---
+
+# Phase 3: C2 in the hardened round (`chainfl/anonsystem.py`, `sketchSecAgg.py`, `mpc/bcfl_screen.mpc`)
+
+`--onchain` now runs C2 (it needs `--aggregator repsketch --secagg hardened`). One round:
+
+1. **begin_round.** Every client makes fresh round keys (Ed25519 signing, X25519 box) and proves
+   the upload circuit with signal = keccak(roundKeyHash), roundKeyHash = keccak("bcfl-roundkeys" |
+   round | keys). The server submits the proofs. The round's participants are the recorded uploads.
+   The slot order is the nullifier order, so it changes every round.
+2. **The hardened C1 round runs on slots.**
+   - The registry takes the round's keys per slot (`Registry.set_round_clients`), and VSS boxes and
+     signatures use them. No client has a long-term key.
+   - The server holds no reputation. The weight is the middle of the proved tier's reputation
+     interval, and tier 0 is screened but not aggregated.
+   - `commit_uploads` closes the round on chain before the beacon reveals.
+3. **end_round.**
+   - The committee posts the verdict root: accepted if the slot passed every check (screening,
+     class, collusion, ZK, tag), rejected otherwise. A round stopped by honest parties gets the
+     empty tree (void: no reputation moves).
+   - At an epoch end every client updates its state, then the claims and payouts whose windows are
+     open are made.
+   - Whitewashing means a new account and stake. The circuit puts it on probation (tier 0).
+
+**Collusion check by secret tag (`--screening mpc`).** Each client inputs its tag (low60 of
+P(7, sk)) and the ρ of its upload proof. The MPC computes Poseidon(8, tag, ρ) and reveals it. The
+committee attests it, and it must equal the slot's on-chain linkCommit; otherwise the slot is left
+out of the round.
+
+The MPC keeps the last W−1 rounds' slot tags and cosine matrices (secret). It matches this round's
+slots to them by secret tag equality, sums the matched cosines, and decides "judged" inside.
+Neither a table index nor a match is revealed.
+
+The MPC runs in the BN254 scalar field (Poseidon inside, `-F 254`, parties `-P r`) only in this
+mode. Non-anonymous C1 runs keep the 128-bit field.
+
+`test_c2_p3c.py` checks that the MPC's flags equal the plaintext collusion rule run on the true
+identities, every round. Mean MPC time is 5 s per round (n = 8, k = 16, 2 cores).
+
+**Fixed on the way.** `zkSecAgg.verify_mpc` failed with MPC screening + ZK without
+`--class-check` (the MPC then has no class input). It now checks only the mask relation there.
+
+**Tests.**
+
+| test | checks | result |
+|---|---|---|
+| `test_c2_p1.py` | circuits | 53/53 |
+| `test_c2_p2.py` | ledger | 54/54 |
+| `test_c2_p3.py` | hardened round on slots, plaintext screening | 18/18 |
+| `test_c2_p3c.py` | MPC tag linking | 13/13 |
+
+C1 `test_phase1-5.py` all still pass: 28, 17, 28, 18 and 17 checks.

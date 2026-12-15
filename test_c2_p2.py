@@ -6,7 +6,7 @@ Six clients, 25 rounds (5 epochs of E = 5):
   0, 1, 2  honest (2 exits after epoch 4 with its stake back)
   3        attacker: rejected in rounds 2-4
   4        sleeper: honest until round 15, rejected from then on
-  5        registers late (round 6): probation until round 11
+  5        registers late (round 6): probation until round 11 (tier 0: screened, not aggregated)
 Committee: 5 members, threshold 3; members 3 and 4 are malicious in round 2 (they vote a root
 that accepts the attacker).
 
@@ -138,18 +138,16 @@ for r in range(EPOCHS * Z.E):
     for i, cl in enumerate(C):
         if not cl.can_upload(r):
             continue
-        if r == 8 and i == 5:
-            unprovable(lambda: cl.upload_entry(r, uhash(r, i)), "late account during probation (round 8)")
-        if r == 5 and i == 3:
-            unprovable(lambda: cl.upload_entry(r, uhash(r, i)), "attacker below tauAgg after epoch 0 (round 5)")
-        if r == 20 and i == 4:
-            unprovable(lambda: cl.upload_entry(r, uhash(r, i)), "sleeper below tauAgg after epoch 3 (round 20)")
-        try:
-            e, _ = cl.upload_entry(r, uhash(r, i))
-        except ProofError:
-            continue                                   # not eligible (probation or reputation)
+        e, _ = cl.upload_entry(r, uhash(r, i))
         entries.append(e)
         who[e[4]] = i
+        for rr, ii, what in ((8, 5, "late account on probation (round 8)"),
+                             (5, 3, "attacker below tauAgg after epoch 0 (round 5)"),
+                             (20, 4, "sleeper below tauAgg after epoch 3 (round 20)")):
+            if r == rr and i == ii:
+                check(f"{what} uploads with tier 0: screened, not aggregated", e[7] == 0)
+        if r == 12 and i == 5:
+            check("late account after probation (round 12) is aggregated", e[7] >= 1, f"tier {e[7]}")
     if r == 1:
         e0 = entries[0]
         reverts(lambda: ledger.submitUploads(r, [e0], {"from": relayer, "silent": True}), "only server", "only the server relays uploads")
@@ -210,16 +208,10 @@ check("late account: regRound 6, joined at epoch 1", round_checks["late"] == (6,
 check("state tree mirror = on-chain root after all updates", view.states.root == ledger.stateRoot())
 reps = [cl.w.states[max(cl.w.states)]["rep"] for cl in C]
 exp = []
-for i in range(6):                     # the rule, with the eligibility the circuits enforce
+for i in range(6):                     # every round from joining on gets a verdict (tier 0 too)
     rr = PARAMS["initRep"]
-    for ep in range(EPOCHS):
-        start = rr
-        for r in range(ep * Z.E, (ep + 1) * Z.E):
-            if i == 5 and r < 6 + PARAMS["probation"]:
-                continue
-            if start < PARAMS["tauAgg"]:
-                continue
-            rr = Z.rep_step(rr, verdict(i, r))
+    for r in range(6 if i == 5 else 0, EPOCHS * Z.E):
+        rr = Z.rep_step(rr, verdict(i, r))
     exp.append(rr)
 check("each client's state = rule applied to its own on-chain verdicts", reps == exp,
       "reps " + ", ".join(f"{x / 1e6:.3f}" for x in reps))
@@ -279,10 +271,7 @@ def play_round(r):
     for i, k in enumerate(K):
         if i == 4 or not k.can_upload(r):
             continue
-        try:
-            e, _ = k.upload_entry(r, uhash(r, i))
-        except ProofError:
-            continue                                   # below tauAgg
+        e, _ = k.upload_entry(r, uhash(r, i))
         ents.append(e)
         who2[e[4]] = i
     submit_uploads(L2, server, r, ents)

@@ -290,3 +290,121 @@
 [32;22m[INFO]  [39;1msnarkJS[0m: -------------------------
 [32;22m[INFO]  [39;1msnarkJS[0m: ZKey Ok!
 beacon: 1001c9287c6bef3c3da72bb0e2f5089d1d12205c9aabc60577d1c4f15c1eb8c9
+--- phase 2 redo for upload (circuit changed: tier 0 instead of a gate) ---
+[32;22m[INFO]  [39;1msnarkJS[0m: Circuit Hash: 
+		60bb6553 31c8284d 46c424a0 035df325
+		f6286931 b47e5215 d54afd93 b422c9e3
+		9bbffcdc bc06f933 ed877fbf db48951b
+		ec2d8a1d b3445f0f fe199f23 c3aa4e44
+[32;22m[INFO]  [39;1msnarkJS[0m: Contribution Hash: 
+		7ae80bf5 c8f37fea 2892fca7 d6573d3f
+		5f9822ea 3aa947a3 1dbcabd0 173020f5
+		56deae35 13597aa3 3ac278b3 9372ddfa
+		148722c7 f97561c5 42f80f38 967216df
+[32;22m[INFO]  [39;1msnarkJS[0m: Circuit Hash: 
+		60bb6553 31c8284d 46c424a0 035df325
+		f6286931 b47e5215 d54afd93 b422c9e3
+		9bbffcdc bc06f933 ed877fbf db48951b
+		ec2d8a1d b3445f0f fe199f23 c3aa4e44
+[32;22m[INFO]  [39;1msnarkJS[0m: Contribution Hash: 
+		ed7f8989 bb2111ba 9432202e a19d9f5f
+		fedf3708 0cb35735 8f1d3433 155587ff
+		3cb487d7 ed21da20 4b33fdf2 059fefc1
+		aab35c8e 15073c87 844555f7 6ec212bd
+[32;22m[INFO]  [39;1msnarkJS[0m: Circuit Hash: 
+		60bb6553 31c8284d 46c424a0 035df325
+		f6286931 b47e5215 d54afd93 b422c9e3
+		9bbffcdc bc06f933 ed877fbf db48951b
+		ec2d8a1d b3445f0f fe199f23 c3aa4e44
+[32;22m[INFO]  [39;1msnarkJS[0m: Contribution Hash: 
+		d57ba1c0 bf42a4bc e0399de3 3d62941f
+		71f63a7f 4992b51e 33b2de4f 9b5e76ec
+		a4ee79d3 5ed28df2 d6154071 d43219b9
+		4893127b f44927b4 54af5c7d 233addcb
+[32;22m[INFO]  [39;1msnarkJS[0m: Circuit Hash: 
+		60bb6553 31c8284d 46c424a0 035df325
+		f6286931 b47e5215 d54afd93 b422c9e3
+		9bbffcdc bc06f933 ed877fbf db48951b
+		ec2d8a1d b3445f0f fe199f23 c3aa4e44
+[32;22m[INFO]  [39;1msnarkJS[0m: Contribution Hash: 
+		e64a6202 5080e698 20f17f13 e3732f18
+		a3a2e61a 2e486790 4e3252e7 d6244296
+		5bd424f8 1ee03bc7 e815af69 8519f908
+		c2eed3d0 e184abcc b0cfd2bd 82326ef6
+[32;22m[INFO]  [39;1msnarkJS[0m: Circuit Hash: 
+		60bb6553 31c8284d 46c424a0 035df325
+		f6286931 b47e5215 d54afd93 b422c9e3
+		9bbffcdc bc06f933 ed877fbf db48951b
+		ec2d8a1d b3445f0f fe199f23 c3aa4e44
+[32;22m[INFO]  [39;1msnarkJS[0m: Contribution Hash: 
+		05d48ac1 e3235652 b7989978 0dc9ed44
+		24891da0 f7baad8e 99d225b2 2941698c
+		a0fa595f 13afc284 741a3dc8 1e487b3f
+		cd03aeca 74dd2d7a b4af6aa6 e1fa4f89
+[32;22m[INFO]  [39;1msnarkJS[0m: Contribution Hash: 
+		b5e5de0a 85fbe5cb ad596bba fe3e4e7b
+		71f42094 409d8aca 48ba3299 f836e188
+		2c17b039 3af74923 48a48583 e21a1ce6
+		9ebb2bba b34f4aff 3de02ed3 b5b06847
+[32;22m[INFO]  [39;1msnarkJS[0m: -------------------------
+[32;22m[INFO]  [39;1msnarkJS[0m: ZKey Ok!
+beacon: fdb7771338f8511d8d3d9959962e74aea099f59561c9a80eda01aa5f6ab38810
+--- phase 2 redo for upload (tag = low60(P(7, sk)) for the MPC collusion check) ---
+[32;22m[INFO]  [39;1msnarkJS[0m: Circuit Hash: 
+		e5b6186a 0f6bed16 7fcfa576 e0f2b326
+		119ef027 7e12a80c eeb602b2 4a337606
+		8004facc 6f06cbd5 29490a4e bca29f86
+		1f626a67 d51108f6 d5e2c9c6 9c67627e
+[32;22m[INFO]  [39;1msnarkJS[0m: Contribution Hash: 
+		cf9b17db b3d767d4 86353567 16a70449
+		d472e608 9bdce37f 836fe292 46a791f9
+		dd76eab1 69181db2 00265f77 62954299
+		b02c1024 b3421e71 9953e4c5 6b95bb8c
+[32;22m[INFO]  [39;1msnarkJS[0m: Circuit Hash: 
+		e5b6186a 0f6bed16 7fcfa576 e0f2b326
+		119ef027 7e12a80c eeb602b2 4a337606
+		8004facc 6f06cbd5 29490a4e bca29f86
+		1f626a67 d51108f6 d5e2c9c6 9c67627e
+[32;22m[INFO]  [39;1msnarkJS[0m: Contribution Hash: 
+		150c0093 f17bd2a9 fcf94002 30dd9002
+		c550f69a a42749f5 95f1a908 55ff5441
+		9d46aab2 2b627e95 3fcb841c 63e479af
+		8a793e4e dd06e6e8 6ba34ddf 588c7c28
+[32;22m[INFO]  [39;1msnarkJS[0m: Circuit Hash: 
+		e5b6186a 0f6bed16 7fcfa576 e0f2b326
+		119ef027 7e12a80c eeb602b2 4a337606
+		8004facc 6f06cbd5 29490a4e bca29f86
+		1f626a67 d51108f6 d5e2c9c6 9c67627e
+[32;22m[INFO]  [39;1msnarkJS[0m: Contribution Hash: 
+		210f6d8b 17261313 ce1300f2 68105dd0
+		59f12a41 b780a100 0539d5ae 92ab7716
+		3aa9863e 6acce92a be4e0c8c 5d4f7a7f
+		3f8b0c49 040cb9ee e92610c8 7b90f57d
+[32;22m[INFO]  [39;1msnarkJS[0m: Circuit Hash: 
+		e5b6186a 0f6bed16 7fcfa576 e0f2b326
+		119ef027 7e12a80c eeb602b2 4a337606
+		8004facc 6f06cbd5 29490a4e bca29f86
+		1f626a67 d51108f6 d5e2c9c6 9c67627e
+[32;22m[INFO]  [39;1msnarkJS[0m: Contribution Hash: 
+		9061d6be 947c1743 b5111f27 c90bffdb
+		7142269e 468b25c2 2b89f9fa 44a04042
+		95e7dc34 ef92a9e8 f79ee00f 2034063f
+		de55f9a7 61db1742 ff8a7342 d01049b0
+[32;22m[INFO]  [39;1msnarkJS[0m: Circuit Hash: 
+		e5b6186a 0f6bed16 7fcfa576 e0f2b326
+		119ef027 7e12a80c eeb602b2 4a337606
+		8004facc 6f06cbd5 29490a4e bca29f86
+		1f626a67 d51108f6 d5e2c9c6 9c67627e
+[32;22m[INFO]  [39;1msnarkJS[0m: Contribution Hash: 
+		f864be7d 65222ae0 76ebc0c2 9f581c31
+		085b4541 f83ff63a e4d7b3aa 382ffd23
+		3e3c2dda 8998df5b 25a60503 1fa30cb9
+		f48d7d13 8574ca1d 9f21cd10 5b25995b
+[32;22m[INFO]  [39;1msnarkJS[0m: Contribution Hash: 
+		07fd560a 3efcf0d5 e0de02d0 059a4f4e
+		e4504e2d d244d02c 793c9df7 f85b56bb
+		946f755a 5d1cc12b a0828a53 800aa730
+		dd45ec4c 50be4ebd efee282a 4ac53233
+[32;22m[INFO]  [39;1msnarkJS[0m: -------------------------
+[32;22m[INFO]  [39;1msnarkJS[0m: ZKey Ok!
+beacon: bbb45fb95031f813c8275e90c8aa05702dd8e3ce7550a9707e9d2070764a47fb

@@ -15,4 +15,4 @@ zk/node_modules/
 zk/build/ptau/
 zk/build/proofs/
 zk/build/*_r1cs.json
-zk/build/ceremony.log
+zk/build/ceremony*.log

@@ -179,26 +179,26 @@ class Task:
         if whitewash and rep_obj is None:
             raise ValueError("--whitewash needs --aggregator repsketch (there is no reputation to escape otherwise)")
         results_path = self.global_args.get('results_csv')
-        ledger = None
+        anon = None
         if self.global_args.get('onchain'):
-            from chainfl.incentive import OnchainIncentives
-            prefix = (results_path[:-4] if results_path and results_path.endswith('.csv') else 'results/run') + '_onchain'
-            ledger = OnchainIncentives(len(self.client_pool), malicious=malicious,
-                                       epoch_len=self.global_args.get('epoch_len', 5),
-                                       init_rep=rep_obj.init if rep_obj is not None else 0.75,
-                                       reward_tau=self.global_args.get('reward_tau', 0.9),
-                                       out_prefix=prefix,
-                                       sybil=self.global_args.get('sybil', 0),
-                                       rep_params=None if rep_obj is None else dict(
-                                           init=rep_obj.init, beta=rep_obj.beta,
-                                           tau=rep_obj.tau, penalty=rep_obj.penalty))
-        if ledger is not None and getattr(self.server, 'secagg', None) == 'hardened':
-            # hardened C1: the ledger is the round's bulletin board and its committee the beacon
+            # C2: anonymous reputation on AnonLedger. The ledger is also the hardened round's
+            # bulletin board and its committee the beacon; the server keeps no reputation.
+            if getattr(self.server, 'secagg', None) != 'hardened' or rep_obj is None:
+                raise ValueError("--onchain (C2) needs --aggregator repsketch --secagg hardened")
+            from chainfl.anonsystem import AnonSystem
             from chainfl.chainboard import ChainBoard
             from chainfl.beacon import BeaconCommittee
-            self.server.board = ChainBoard(ledger)
-            self.server.beacon = BeaconCommittee(self.server.board, n=len(ledger.committee),
-                                                 t=ledger.ledger.threshold())
+            prefix = (results_path[:-4] if results_path and results_path.endswith('.csv') else 'results/run') + '_onchain'
+            anon = AnonSystem(len(self.client_pool), malicious=malicious,
+                              epoch_len=self.global_args.get('epoch_len', 5), out_prefix=prefix,
+                              sybil=self.global_args.get('sybil', 0), rep_init=rep_obj.init, rep_tau=rep_obj.tau,
+                              probation=rep_obj.probation, reward_tau=self.global_args.get('reward_tau', 0.9),
+                              beta=rep_obj.beta, penalty=rep_obj.penalty)
+            self.server.anon = anon
+            self.server.reputation = None
+            self.server.board = ChainBoard(anon)
+            self.server.beacon = BeaconCommittee(self.server.board, n=len(anon.committee),
+                                                 t=anon.ledger.threshold())
         n_rejoins = 0
         att_rounds = 0          # rounds in which the attackers attacked
         att_included = 0        # attacker uploads that went into the model while attacking
@@ -227,6 +227,8 @@ class Task:
                     client.test(epoch = i)
                 client.sign_test(epoch = i)
             t_train = time.perf_counter() - t_round
+            if anon is not None:        # C2: round keys, upload proofs, slots
+                self.server.anon_slots = anon.begin_round(i)
             self.server.receive_upload(self.client_pool)
             t_agg0 = time.perf_counter()
             global_model = self.server.aggregate()
@@ -243,27 +245,20 @@ class Task:
 
             res = self._evaluate_global(global_model)
             rejected = list(getattr(self.server, 'rejected_last_round', []))
-            if ledger is not None:
-                n = len(self.client_pool)
-                hashes = getattr(self.server, 'last_update_hashes', None) or [None] * n
-                rep = getattr(self.server, 'last_reputation', None) or None
-                # verdict on chain = passed screening (the reputation rule's input); falls back
-                # to "included" for aggregators without separate screening lists
-                screened_out = set(getattr(self.server, 'last_screen_rejected', rejected)) | \
-                    set(getattr(self.server, 'last_head_rejected', []))
-                ledger.on_round(i, [c for c in range(n) if c not in screened_out], hashes, rep)
+            if anon is not None:        # C2: the committee posts the round's verdicts; epoch end: updates, rewards
+                anon.end_round(i, self.server.anon_slots, self.server.last_checks_accepted)
             if whitewash:
                 # an attacker that has been shut out drops its identity and comes back as a new one
                 for m in sorted(malicious):
-                    r_now = rep_obj.get(m)
+                    r_now = anon.rep_of(m) if anon is not None else rep_obj.get(m)
                     if r_now < rep_obj.tau:
-                        if hasattr(self.server, 'forget_client'):
+                        if anon is not None:
+                            anon.rejoin(m)                  # new account and stake; probation in the circuit
+                        elif hasattr(self.server, 'forget_client'):
                             self.server.forget_client(m)    # fresh reputation, probation, collusion history
                         else:
                             rep_obj.reset(m)
                         n_rejoins += 1
-                        if ledger is not None:
-                            ledger.rejoin(m, r_now)
                         print(f"[whitewash] round {i}: attacker {m} (reputation {r_now:.3f}) re-registers as a new identity")
             caught = len([r for r in rejected if r in malicious])
             honest_rej = len([r for r in rejected if r not in malicious])
@@ -315,5 +310,5 @@ class Task:
             "whitewash_rejoins": n_rejoins,
         }
         print("[summary] " + ", ".join(f"{k} {v}" for k, v in extra.items()))
-        if ledger is not None:
-            ledger.finish(extra)
+        if anon is not None:
+            anon.finish(extra)
