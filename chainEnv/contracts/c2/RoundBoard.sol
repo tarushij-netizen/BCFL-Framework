@@ -3,8 +3,8 @@ pragma solidity ^0.8.0;
 
 /*
  * The round bulletin board of hardened C1 (beacon deals, complaints, reveals, reconstruction
- * shares, anchors, outcome), unchanged from ReputationLedger.sol so the C1 code works against
- * either ledger. A contract that inherits it decides when a round closes (_closeRound).
+ * shares, anchors, outcome), as the C1 code expects it (carried over unchanged from the first C2
+ * ledger). A contract that inherits it decides when a round closes (_closeRound).
  *
  * While a round is open, members post beacon deals, complaints and answers. Once it is closed
  * (the round's uploads are fixed), they post reveals and reconstruction shares, so the round's

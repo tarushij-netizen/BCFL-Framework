@@ -11,7 +11,7 @@ Phase 4 makes each of these either impossible or detected before anyone acts on 
                signature does not verify, so (b) fails.
   anchors      at four points of the round (board.ANCHOR_PHASES: setup, uploads, outcome, final)
                the server records a digest of the posts it claims to have relayed on the ledger
-               (ReputationLedger.postAnchor with --onchain; the ledger shows everyone the same
+               (AnonLedger.postAnchor with --onchain; the ledger shows everyone the same
                value). Before acting, a reader compares the digest of its own view with the
                anchor and refuses on a mismatch, so (a) and (c) are caught before any client
                uploads or any holder reveals a share.

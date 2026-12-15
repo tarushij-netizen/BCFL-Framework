@@ -1,10 +1,11 @@
 """
-ChainBoard: the hardened-C1 bulletin board backed by ReputationLedger (used with --onchain).
+ChainBoard: the hardened-C1 bulletin board backed by AnonLedger (RoundBoard.sol; --onchain).
 
 Every post is also sent to the contract, which enforces the same OPEN / CLOSED rules as
-MemoryBoard (a deal after recordRound, or a reveal before it, reverts on chain). Committee
-member m (1..n) posts from committee account m-1; the server posts the upload commitments
-(recordRound, which closes the round on chain) and the round outcome.
+MemoryBoard (a deal after closeRound, or a reveal before it, reverts on chain). Committee
+member m (1..n) posts from committee account m-1; the server closes the round on chain when the
+upload commitments are fixed (commit_uploads -> AnonSystem.record_commitments -> closeRound) and
+posts the anchors and the round outcome.
 
 Data availability: deal data and shares travel in contract events; storage keeps only the
 hash of each deal and each revealed secret. `audit(rnd)` checks this copy of the log against
@@ -22,11 +23,12 @@ def encode_deal(value, n):
 
 
 class ChainBoard(MemoryBoard):
-    def __init__(self, incentives):
+    def __init__(self, system):
+        """system: chainfl.anonsystem.AnonSystem (ledger, committee, server, gas log)."""
         super().__init__()
-        self.inc = incentives
-        self.ledger = incentives.ledger
-        self.members = incentives.committee            # brownie accounts, member m = members[m-1]
+        self.inc = system
+        self.ledger = system.ledger
+        self.members = system.committee                # brownie accounts, member m = members[m-1]
         self.n = len(self.members)
 
     def _acct(self, m):

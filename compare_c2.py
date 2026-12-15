@@ -1,4 +1,5 @@
-"""Table for the C2/C3 attack experiments (run_c2_attacks.sh).
+"""Table for the attack experiments (run_c3_*.sh; with --onchain runs, the C2 reward columns
+come from each run's *_onchain_summary.csv).
 Usage: python compare_c2.py [results/c2]"""
 import csv
 import glob

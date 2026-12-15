@@ -9,7 +9,8 @@ fixed, and only then may the beacon be revealed. So no client can know the sketc
 its upload can still change.
 
 MemoryBoard keeps the log in Python (runs without a blockchain). ChainBoard (chainfl/chainboard.py)
-also writes every post to ReputationLedger, which enforces the same phase rules on chain.
+also writes every post to AnonLedger (its RoundBoard part), which enforces the same phase
+rules on chain.
 """
 
 OPEN_KINDS = {"upload_commit", "beacon_deal", "beacon_complaint", "beacon_open",
