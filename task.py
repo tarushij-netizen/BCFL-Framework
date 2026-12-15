@@ -185,7 +185,10 @@ class Task:
             # bulletin board and its committee the beacon; the server keeps no reputation.
             if getattr(self.server, 'secagg', None) != 'hardened' or rep_obj is None:
                 raise ValueError("--onchain (C2) needs --aggregator repsketch --secagg hardened")
-            from chainfl.anonsystem import AnonSystem
+            if getattr(self.server, 'screening', None) != 'mpc':
+                raise ValueError("--onchain (C2) needs --screening mpc: the committee members take their "
+                                 "verdicts from their own MPC outputs")
+            from chainfl.anonprocs import ProcessAnonSystem as AnonSystem
             from chainfl.chainboard import ChainBoard
             from chainfl.beacon import BeaconCommittee
             prefix = (results_path[:-4] if results_path and results_path.endswith('.csv') else 'results/run') + '_onchain'

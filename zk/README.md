@@ -202,10 +202,10 @@ Still in the threat model as assumptions, not fixed here:
      open are made.
    - Whitewashing means a new account and stake. The circuit puts it on probation (tier 0).
 
-**Collusion check by secret tag (`--screening mpc`).** Each client inputs its tag (low60 of
-P(7, sk)) and the ρ of its upload proof. The MPC computes Poseidon(8, tag, ρ) and reveals it. The
-committee attests it, and it must equal the slot's on-chain linkCommit; otherwise the slot is left
-out of the round.
+**Collusion check by secret tag (`--screening mpc`).** Each slot's tag (low60 of P(7, sk)) and the
+ρ of its upload proof enter the MPC as secret input (Phase 4: as additive shares from the committee
+members, see below). The MPC computes Poseidon(8, tag, ρ) and reveals it. The committee attests it,
+and it must equal the slot's on-chain linkCommit; otherwise the slot is left out of the round.
 
 The MPC keeps the last W−1 rounds' slot tags and cosine matrices (secret). It matches this round's
 slots to them by secret tag equality, sums the matched cosines, and decides "judged" inside.
@@ -214,11 +214,55 @@ Neither a table index nor a match is revealed.
 The MPC runs in the BN254 scalar field (Poseidon inside, `-F 254`, parties `-P r`) only in this
 mode. Non-anonymous C1 runs keep the 128-bit field.
 
-`test_c2_p3c.py` checks that the MPC's flags equal the plaintext collusion rule run on the true
-identities, every round. Mean MPC time is 5 s per round (n = 8, k = 16, 2 cores).
-
 **Fixed on the way.** `zkSecAgg.verify_mpc` failed with MPC screening + ZK without
 `--class-check` (the MPC then has no class input). It now checks only the mask relation there.
+
+# Phase 4: clients and committee members as separate processes (`chainfl/c2agent.py`, `chainfl/anonprocs.py`)
+
+`--onchain` now needs `--screening mpc` (with plaintext screening Task refuses to start), and runs
+every C2 actor as its own OS process. The training process is only the coordinator (server and
+relayer accounts).
+
+| process | holds | does |
+|---|---|---|
+| client agent (one per client, `ClientAgent`) | its secret sk, all its states (current and whitewashed wallets), its registration and payout accounts, its prover, its own chain view | registers; proves join / upload / update / exit / claim; per round makes the round keys, secret-shares its tag and ρ, sends each member its share directly |
+| member agent (one per member, `MemberAgent`) | its chain account, its MPC party (its stdin = its private input), its MPC observer client, the shares it received | inputs its shares to the MPC; computes the round's verdicts from its own MPC outputs and the chain; posts the verdict root and its C1 board posts from its own account |
+| coordinator (`ProcessAnonSystem`) | server and relayer accounts, the clients' MPC data clients (sketches), the one-round C1 keys | submits uploads, closes rounds, relays joins/updates/claims/exits, funds, withdraws |
+
+Channels (`chainfl/c2net.py`): authenticated local sockets, a per-run key. The coordinator never
+receives sk, a state, a tag, ρ or a share.
+
+**Shares and their binding.** A client splits tag and ρ into one additive share per member (mod
+r), with a salt each, and commits to every share: cm_p = P(11, tag_p, ρ_p, salt_p). The
+commitments are appended to the round-key hash, so the upload proof's signal binds them on chain.
+Member p checks the hash of what it received against the chain's uploadHash for that nullifier
+(a share that does not match is dropped: input 0). In the MPC each member inputs its 3N values with
+`sint.get_input_from(p)`; the MPC adds the shares, reveals h = P(8, tag, ρ) and every cm_p.
+
+- **h ≠ linkCommit:** the client shared another tag than the one its proof binds. Its slot is not
+  valid (left out, rejected).
+- **cm_p ≠ the committed cm_p:** member p changed a share. The coordinator aborts the round and the
+  members post the void verdict root (empty tree), so nobody's reputation moves. Every member sees
+  this itself from its own observer output; nobody has to trust the coordinator for it.
+
+**Verdicts by the members.** After the MPC's decision each member builds the verdict list itself:
+accepted = slot present and valid (pres) & screen ok & class ok & not flagged & h = linkCommit
+(from the chain). The coordinator's own accepted set is not used. A round the coordinator closed
+in the MPC before screening, or that never reached the MPC, gets the void root.
+
+**What still is a simplification.**
+
+- Network anonymity stays an assumption (as in the threat model). The coordinator knows which
+  socket is which agent; its code uses that only for the results (who was paid, for the reward
+  table).
+- C1's in-round client role (masking, VSS boxes, signatures) is still simulated in the coordinator
+  with the one-round keys the client agent hands over. These keys are fresh per round and say
+  nothing about the client's other rounds.
+- The beacon dealers' secrets are still computed in the coordinator; their posts go from the
+  members' accounts.
+- The public "valid" input of the MPC (proof checks) comes from the coordinator, as in C1. The
+  members check the tag part (h) themselves; the Groth16 and C1 ZK proofs are public and anyone
+  can re-verify them.
 
 **Tests.**
 
@@ -226,7 +270,12 @@ identities, every round. Mean MPC time is 5 s per round (n = 8, k = 16, 2 cores)
 |---|---|---|
 | `test_c2_p1.py` | circuits | 53/53 |
 | `test_c2_p2.py` | ledger | 54/54 |
-| `test_c2_p3.py` | hardened round on slots, plaintext screening | 18/18 |
-| `test_c2_p3c.py` | MPC tag linking | 13/13 |
+| `test_c2_p3.py` | hardened round on slots, in-process, plaintext screening | 18/18 |
+| `test_c2_p4.py` | 13 processes, MPC tag linking from shares, members' own verdicts, a cheating client and a cheating member | 22/22 |
+
+`test_c2_p4.py` (8 clients, 3 colluders, 10 rounds, one whitewash): the MPC's collusion flags equal
+the plaintext rule on the true identities in every round; client 7's wrong tag (round 3) is caught;
+member 2's changed share (round 9) voids the round, and the epoch update counts it as absent for
+everyone. Mean MPC time 6 s per round (n = 8, k = 16, 2 cores). It replaces `test_c2_p3c.py`.
 
 C1 `test_phase1-5.py` all still pass: 28, 17, 28, 18 and 17 checks.

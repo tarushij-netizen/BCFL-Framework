@@ -36,8 +36,12 @@ from secure.signing import Identity
 ROUND_KEY_DOMAIN = b"bcfl-roundkeys|"
 
 
-def round_key_hash(rnd, sig_pk, box_pk):
-    return keccak(ROUND_KEY_DOMAIN + int(rnd).to_bytes(8, "big") + bytes(sig_pk) + bytes(box_pk))
+def round_key_hash(rnd, sig_pk, box_pk, share_commits=()):
+    """What a client's upload proof binds (as keccak(roundKeyHash) mod p): the round, its round
+    signing and box public keys and (Phase 4) the commitments to the tag/rho shares it gives each
+    committee member."""
+    return keccak(ROUND_KEY_DOMAIN + int(rnd).to_bytes(8, "big") + bytes(sig_pk) + bytes(box_pk)
+                  + b"".join(int(c).to_bytes(32, "big") for c in share_commits))
 
 
 def tier_weights(params):
@@ -58,6 +62,7 @@ class RoundSlots:
         self.rnd = rnd
         self.order, self.nullifiers, self.tiers, self.links = [], [], [], []
         self.ids, self.boxes, self.tags, self.rhos = {}, {}, {}, {}
+        self.share_commits = {}          # Phase 4: slot -> commitments to its tag/rho shares, per member
 
     @property
     def n(self):

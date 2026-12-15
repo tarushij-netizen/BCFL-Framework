@@ -36,10 +36,14 @@
 # verify (valid) and only those clients are screened.
 #
 # C2 (LINK=1, anonymous clients): the N inputs are the round's slots, and slots mean nothing from
-# one round to the next. Each client also inputs its collusion tag (60 bits, the same every round)
-# and the rho of its upload proof. The MPC computes h = Poseidon(8, tag, rho) and reveals it with the
-# ZK outputs; it must equal the linkCommit the client's upload proof put on chain, so the tag is the
-# one bound to the client's secret (the coordinator reports a mismatch as not valid). The collusion
+# one round to the next. Each client also gives the MPC its collusion tag (60 bits, the same every
+# round) and the rho of its upload proof -- not through the coordinator: it splits both into NP
+# additive shares and sends share p to committee member p, whose MPC party inputs it (party p's
+# private input, read from its stdin), with a salt; per slot and party the MPC reveals
+# cm = Poseidon(11, tag share, rho share, salt), which the client bound on chain beforehand (its
+# round-key hash), so a member that changes a share is caught. The MPC sums the shares and reveals
+# h = Poseidon(8, tag, rho); it must equal the linkCommit the client's upload proof put on chain, so
+# the tag is the one bound to the client's secret (a mismatch: the slot is not valid). The collusion
 # check then links rounds by tag, inside the MPC: for each of the last W-1 rounds it keeps the slots'
 # tags and the round's cosine matrix (secret), matches this round's slots to that round's by secret
 # tag equality, and sums the matched cosines; "judged" (seen with a valid tag in every one of the
@@ -50,8 +54,9 @@
 #                           pub2 = [coll_active, lo, hi, judged[N], valid[N]]  (after them;
 #                                   judged is ignored with LINK=1)
 #
-# Compile:  ./compile.py -F 128 bcfl_screen N K C W SIM MAG CMAD CTHR GROUP OBS ZK LINK
-#   C = 0 disables the class check, W = 0 disables the collusion check; LINK=1: -F 254.
+# Compile:  ./compile.py -F 128 bcfl_screen N K C W SIM MAG CMAD CTHR GROUP OBS ZK LINK NP
+#   C = 0 disables the class check, W = 0 disables the collusion check; LINK=1: -F 254, NP = the
+#   number of parties (= committee members); with LINK the final outputs also carry present[N].
 
 from Compiler import mpc_math
 
@@ -61,8 +66,8 @@ SIM, MAG, CMAD, CTHR, GROUP = float(args[4]), float(args[5]), float(args[6]), fl
 OBS = int(args[9]) if len(args) > 9 else 0
 ZK = int(args[10]) if len(args) > 10 else 0
 LINK = int(args[11]) if len(args) > 11 else 0
-NIN = K + C + (2 if ZK else 0) + (2 if LINK else 0)
-OFF_LINK = K + C + (2 if ZK else 0)
+NP = int(args[12]) if len(args) > 12 else 0
+NIN = K + C + (2 if ZK else 0)
 F = 24
 sfix.set_precision(F, 56)
 cfix.set_precision(F, 56)
@@ -140,16 +145,23 @@ if LINK:
     _RF, _RP = 8, 56
 
 
-def poseidon3(a, b, c):
-    """Poseidon(a, b, c) over BN254 (circomlib parameters, t = 4), elementwise on sint vectors."""
-    st = [sint(0, size=a.size), a, b, c]
-    for r in range(_RF + _RP):
-        st = [x + cint(_PC[r * _T + i]) for i, x in enumerate(st)]
-        if r < _RF // 2 or r >= _RF // 2 + _RP:
+_NRP = [56, 57, 56, 60, 60, 63, 64, 63]
+
+
+def poseidon(*xs):
+    """Poseidon(x1, ..., xk) over BN254 (circomlib parameters, t = k + 1), elementwise on sint vectors."""
+    t = len(xs) + 1
+    C_ = [int(x) for x in _P["C"][str(t)]]
+    M_ = [[int(x) for x in r] for r in _P["M"][str(t)]]
+    rp = _NRP[t - 2]
+    st = [sint(0, size=xs[0].size)] + list(xs)
+    for r in range(_RF + rp):
+        st = [x + cint(C_[r * t + i]) for i, x in enumerate(st)]
+        if r < _RF // 2 or r >= _RF // 2 + rp:
             st = [x * x * x * x * x for x in st]
         else:
             st[0] = st[0] * st[0] * st[0] * st[0] * st[0]
-        st = [sum(st[j] * cint(_PM[i][j]) for j in range(_T)) for i in range(_T)]
+        st = [sum(st[j] * cint(M_[i][j]) for j in range(t)) for i in range(t)]
     return st[0]
 
 
@@ -197,8 +209,6 @@ def _round():
                     prof[i].assign_vector(sint.concat(x[K:K + C]))
                 if ZK:
                     mus[i].assign_vector(sint.concat(x[K + C:K + C + 2]))
-                if LINK:
-                    linkin[i].assign_vector(sint.concat(x[OFF_LINK:OFF_LINK + 2]))
 
             @else_
             def _():
@@ -207,8 +217,20 @@ def _round():
                     prof[i].assign_all(0)
                 if ZK:
                     mus[i].assign_all(0)
-                if LINK:
-                    linkin[i].assign_all(0)
+
+        if LINK:
+            # each committee member's party inputs its shares of every slot's tag and rho, and
+            # a salt: [tag shares N, rho shares N, salts N] (zeros for a slot without shares)
+            sh = []
+            for p in range(NP):
+                a_ = sint.Array(3 * N)
+                a_.assign_vector(sint.get_input_from(p, size=3 * N))
+                sh.append(a_)
+            tagv = sum(x.get_vector(0, N) for x in sh)
+            rhov = sum(x.get_vector(N, N) for x in sh)
+            for i in range(N):
+                linkin[i][0] = tagv[i]
+                linkin[i][1] = rhov[i]
 
         # inputs are fixed: now draw the coefficients, so no client could have chosen its
         # inputs (or masks) knowing them
@@ -229,12 +251,11 @@ def _round():
                     ok = ok * (((q_ >= 0) * (q_ < 2 ** 58)).sum() == C)
                 outz += [v1, v2, ok]
         if LINK:
-            tg, rh = sint.Array(N), sint.Array(N)
-            for i in range(N):
-                tg[i] = linkin[i][0]
-                rh[i] = linkin[i][1]
-            hv = poseidon3(sint(8, size=N), tg.get_vector(), rh.get_vector())
+            hv = poseidon(sint(8, size=N), tagv, rhov)
             outz += [hv[i] for i in range(N)]
+            for p in range(NP):
+                cm = poseidon(sint(11, size=N), sh[p].get_vector(0, N), sh[p].get_vector(N, N), sh[p].get_vector(2 * N, N))
+                outz += [cm[i] for i in range(N)]
         if ZK or LINK:
             sint.reveal_to_clients(coord, outz)
 
@@ -356,11 +377,13 @@ def _round():
                 flags.append(coll_active * judged[i] * (partners >= GROUP - 1))
             coll_flag = flags
 
-        out = sint.Array(3 * N)
+        out = sint.Array((4 if LINK else 3) * N)
         for i in range(N):
             out[i] = screen_ok[i]
             out[N + i] = class_ok[i]
             out[2 * N + i] = coll_flag[i]
+            if LINK:
+                out[3 * N + i] = sint(0) + pres[i]     # who was in the round (the members' verdicts)
         sint.reveal_to_clients(coord, list(out))
 
         # ---- sum of the accepted raw sketches, for the sum check

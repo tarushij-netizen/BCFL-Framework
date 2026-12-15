@@ -251,12 +251,13 @@ class Wallet:
                "memberPath": members.path(self.member_index), "salt": salt}
         return inp, dict(rep=init_rep, salt=salt, acc=0, epoch=epoch)
 
-    def upload_input(self, states: MerkleTree, rnd, signal, params):
+    def upload_input(self, states: MerkleTree, rnd, signal, params, rho=None):
         """params: tauAgg, probation, thr1, thr2. Returns (input, rho); rho and the tag go to the
-        MPC as secret shares."""
+        MPC as secret shares (rho may be chosen beforehand: the share commitments are bound in
+        the signal)."""
         e = rnd // E
         st = self.states[e]
-        rho = rand_field()
+        rho = rand_field() if rho is None else rho
         inp = {"stateRoot": states.root, "round": rnd, "epoch": e,
                "nullifier": upload_nullifier(self.sk, rnd), "signalHash": signal,
                "linkCommit": link_commit(collusion_tag(self.sk), rho),

@@ -1,0 +1,253 @@
+"""
+C2 Phase 4: AnonSystem with every client and every committee member in its own process
+(chainfl/c2agent.py). Same interface as AnonSystem (Task and the hardened round use either);
+what changes is who holds what:
+
+  coordinator (this object, in the training process): the server and relayer accounts; it submits
+     the upload proofs, closes rounds, relays joins/updates/claims/exits and payouts, and funds
+     accounts. It never holds a client's secret, states, tag or rho, and it does not post verdicts.
+  client agents: one per client (plus idle Sybil accounts), see ClientAgent.
+  member agents: one per committee member: its chain account (C1 board posts, verdict roots), its
+     MPC party (its private input = the tag/rho shares it received) and its MPC observer.
+
+Needs --screening mpc (the members' verdicts come from their own MPC outputs).
+"""
+import os
+import subprocess
+import sys
+import time
+
+from chainfl import c2net
+from chainfl import zkstate as Z
+from chainfl.anonledger import PARAMS, ChainView, close_round, connect, deploy, send, submit_uploads
+from chainfl.anonsystem import AnonSystem, RoundSlots, tier_weights
+from secure.channel import KeyPair
+from secure.signing import Identity
+
+_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+class MemberProxy:
+    """Stands for a committee member's account in ChainBoard: its posts go to the member's process."""
+
+    def __init__(self, peer):
+        self.peer = peer
+        self.address = peer.hello["address"]
+
+    def agent_tx(self, fn, args):
+        return self.peer.call("tx", fn=fn, args=args)
+
+    def __str__(self):
+        return self.address
+
+
+class ProcessAnonSystem(AnonSystem):
+    def __init__(self, n_clients, malicious=(), epoch_len=Z.E, out_prefix="results/run_onchain", sybil=0,
+                 rep_init=0.75, rep_tau=0.6, probation=0, reward_tau=0.9, fund_per_epoch=10 ** 18,
+                 committee_size=5, threshold=3, beta=0.7, penalty=0.5, base_port=None, log_dir=None):
+        if epoch_len != Z.E:
+            raise ValueError(f"--epoch-len must be {Z.E}: the circuits are compiled for E = {Z.E}")
+        if abs(beta - Z.BN / Z.BD) > 1e-9 or abs(penalty - Z.PN / Z.PD) > 1e-9:
+            raise ValueError(f"the circuits use beta {Z.BN}/{Z.BD} and penalty {Z.PN}/{Z.PD}")
+        self.proj = connect()
+        from brownie import accounts
+        self.n, self.malicious, self.out_prefix = n_clients, set(malicious), out_prefix
+        self.fund_per_epoch = fund_per_epoch
+        self.server, self.relayer = accounts[0], accounts[1]
+        sc = Z.SCALE
+        self.params = dict(PARAMS, initRep=int(round(rep_init * sc)), tauAgg=int(round(rep_tau * sc)),
+                           probation=int(probation), rewardTau=int(round(reward_tau * sc)))
+        self.params["thr1"] = max(self.params["thr1"], self.params["tauAgg"])
+        self.params["thr2"] = max(self.params["thr2"], self.params["thr1"])
+        self.params["rt1"] = max(self.params["rt1"], self.params["rewardTau"])
+        self.params["rt2"] = max(self.params["rt2"], self.params["rt1"])
+        self.tier_w = tier_weights(self.params)
+        self.gas, self.rejoins, self.paid_to, self.claims = {}, {}, {}, {}
+        self.proof_seconds = 0.0
+        self._mpc_rounds = set()
+        self.mpc = None
+
+        # ---------------------------------------------------------------- the processes
+        c2net.authkey()                                  # one key for this run's channels
+        base = int(base_port or os.environ.get("BCFL_C2_PORT", 15100))
+        self.log_dir = log_dir or os.path.join(os.path.dirname(out_prefix) or ".", "c2agents")
+        os.makedirs(self.log_dir, exist_ok=True)
+        listener = c2net.listen(base)
+        self.member_ports = [base + 1 + m for m in range(committee_size)]
+        self._procs = []
+        roles = [("member", m + 1) for m in range(committee_size)] + \
+                [("client", c) for c in range(n_clients)] + [("client", n_clients + s) for s in range(sybil)]
+        env = dict(os.environ)
+        for role, idx in roles:
+            cmd = [sys.executable, "-m", "chainfl.c2agent", "--role", role, "--index", str(idx),
+                   "--coord-port", str(base)]
+            if role == "member":
+                cmd += ["--share-port", str(self.member_ports[idx - 1])]
+            log = open(os.path.join(self.log_dir, f"{role}{idx}.log"), "w")
+            self._procs.append(subprocess.Popen(cmd, cwd=_ROOT, env=env, stdout=log, stderr=subprocess.STDOUT))
+        peers = {}
+        for _ in roles:
+            conn = listener.accept()
+            hello = conn.recv()
+            peers[(hello["role"], hello["index"])] = c2net.Peer(conn, hello["role"], hello["index"], hello)
+        listener.close()
+        self.members = [peers[("member", m + 1)] for m in range(committee_size)]
+        self.client_peers = [peers[("client", c)] for c in range(n_clients)]
+        self.sybil_peers = [peers[("client", n_clients + s)] for s in range(sybil)]
+        self.sybils = self.sybil_peers
+        self.committee = [MemberProxy(p) for p in self.members]
+
+        # ---------------------------------------------------------------- chain
+        for p in self.members:
+            self.server.transfer(p.hello["address"], "10 ether", silent=True)
+        for p in self.client_peers + self.sybil_peers:
+            self.server.transfer(p.hello["address"], self.params["stake"] + 10 ** 17, silent=True)
+        self.ledger = deploy(self.server, self.committee, threshold, self.params)
+        self.view = ChainView(self.ledger)
+        for p in self.members:
+            p.call("init", ledger=self.ledger.address)
+        for p in self.client_peers + self.sybil_peers:
+            p.call("init", ledger=self.ledger.address, member_ports=self.member_ports)
+        self.owner = [(c, p) for c, p in enumerate(self.client_peers)] + [("sybil", p) for p in self.sybil_peers]
+        for who, p in self.owner:
+            self._enrol(p)
+
+    # ------------------------------------------------------------------ helpers
+    def _relay(self, payload, label):
+        tx = send(getattr(self.ledger, payload["fn"]), *payload["args"], sender=self.relayer)
+        self._gas(label, tx)
+        self.proof_seconds += payload.get("ms", 0) / 1000
+        return tx
+
+    def _enrol(self, p):
+        self.gas.setdefault("register", []).append(p.call("register")["gas"])
+        self._relay(p.call("join_payload"), "join")
+        p.call("joined")
+
+    def rep_of(self, c):
+        r = self.client_peers[c].call("rep")
+        return r / Z.SCALE
+
+    def rejoin(self, c):
+        p = self.client_peers[c]
+        self.rejoins[c] = self.rejoins.get(c, 0) + 1
+        addr = p.call("rejoin")["address"]
+        self.server.transfer(addr, self.params["stake"] + 10 ** 17, silent=True)
+        self._enrol(p)
+
+    # ------------------------------------------------------------------ MPC (the members run it)
+    def attach_mpc(self, mpc):
+        """Start the screening MPC with the committee: every member runs its own party and
+        observer; this side only connects the coordinator and the clients' sketch inputs."""
+        mpc.prepare()
+        os.makedirs(mpc.log_dir, exist_ok=True)
+        for q, p in enumerate(self.members):
+            argv, cwd = mpc.party_command(q)
+            p.call("start_party", argv=argv, cwd=cwd, log=os.path.join(mpc.log_dir, f"party{q}.log"))
+        mpc.start()
+        for o, p in enumerate(self.members):
+            p.call("connect_observer", root=mpc.root, port=mpc.port, parties=mpc.parties,
+                   client_id=mpc.n + 1 + o, n=mpc.n, k=mpc.k, c=mpc.c, zk=mpc.zk)
+        mpc.feed = self._feed
+        mpc.observe = lambda stage, cnt: c2net.call_all(self.members, "observe", stage=stage, count=cnt)
+        self.mpc = mpc
+        return mpc
+
+    def _feed(self, rnd):
+        self._mpc_rounds.add(rnd)
+        c2net.call_all(self.members, "feed", rnd=rnd)
+
+    # ------------------------------------------------------------------ rounds
+    def begin_round(self, rnd):
+        if rnd % Z.E == 0:
+            self._gas("fund", send(self.ledger.fund, rnd // Z.E, sender=self.server, value=self.fund_per_epoch))
+        replies = c2net.call_all(self.client_peers, "round_entry", rnd=rnd)
+        rows = []
+        for c, r in enumerate(replies):
+            if r is None:
+                continue
+            self.proof_seconds += r["ms"] / 1000
+            rows.append((r["entry"][4], c, r))
+        g = submit_uploads(self.ledger, self.server, rnd, [r["entry"] for _, _, r in rows])
+        self.gas.setdefault("submitUploads (per upload)", []).append(g // max(1, len(rows)))
+        self.view.sync()
+        slots = RoundSlots(rnd)
+        for s, (nul, c, r) in enumerate(sorted(rows, key=lambda x: x[0])):
+            ident, box = Identity(r["sig_sk"]), KeyPair(r["box_sk"])
+            from chainfl.anonsystem import round_key_hash
+            if bytes(self.view.upload_info[(rnd, nul)]["uploadHash"]) != round_key_hash(rnd, ident.pk, box.pk,
+                                                                                     r["commits"]):
+                raise RuntimeError(f"round {rnd}: slot {s}'s round keys differ from the chain")
+            slots.order.append(c)
+            slots.nullifiers.append(nul)
+            slots.tiers.append(r["entry"][7])
+            slots.links.append(r["entry"][6])
+            slots.ids[s], slots.boxes[s] = ident, box
+            slots.share_commits[s] = list(r["commits"])
+        return slots
+
+    def end_round(self, rnd, slots, accepted_slots):
+        """The members post the verdict root themselves (from their own MPC outputs); a round
+        without an MPC run (stopped before it) is void."""
+        if not self.ledger.roundClosed(rnd):
+            self._gas("closeRound", close_round(self.ledger, self.server, rnd))
+        ran = rnd in self._mpc_rounds and (self.mpc is None or rnd not in self.mpc.closed_early)
+        for p in self.members:
+            if self.ledger.verdictFinal(rnd):
+                break
+            r = p.call("post_verdict", rnd=rnd, ran=ran)
+            if r.get("posted"):
+                self.gas.setdefault("postVerdictRoot", []).append(r["gas"])
+        if not self.ledger.verdictFinal(rnd):
+            raise RuntimeError(f"round {rnd}: the committee did not finalise the verdict root")
+        if (rnd + 1) % Z.E == 0:
+            self._end_epoch(rnd // Z.E)
+
+    def _end_epoch(self, ep):
+        live = [p for p in self.client_peers + self.sybil_peers]
+        pays = c2net.call_all(live, "update_payload", epoch=ep)
+        for p, pay in zip(live, pays):
+            if pay is None:
+                continue
+            self._relay(pay, "update")
+            p.call("updated")
+        now = ep + 1
+        e = now - Z.V
+        if e >= 0:
+            for (who, p), pays in zip(self.owner, c2net.call_all([p for _, p in self.owner], "claim_payloads", epoch=e)):
+                for pay in pays:
+                    self._relay(pay, "claim")
+                    self.claims[(e, pay["cn"])] = who
+                    self.paid_to[str(pay["dest"])] = who
+        e2 = now - Z.V - self.params["claimWindow"]
+        if e2 >= 0:
+            for (e_, cn), who in self.claims.items():
+                if e_ == e2:
+                    self._gas("withdraw", send(self.ledger.withdraw, e2, cn, sender=self.relayer))
+
+    # ------------------------------------------------------------------ test hooks
+    def cheat(self, c, rnd, kind="bad_tag"):
+        return self.client_peers[c].call("cheat", rnd=rnd, kind=kind)
+
+    def corrupt_member(self, m, rnd):
+        return self.members[m - 1].call("corrupt", rnd=rnd)
+
+    def finish(self, extra=None):
+        out = super().finish(extra)
+        self.shutdown()
+        return out
+
+    def shutdown(self):
+        if self.mpc is not None:
+            self.mpc.stop()
+            self.mpc = None
+        for p in self.members + self.client_peers + self.sybil_peers:
+            try:
+                p.call("stop")
+            except Exception:
+                pass
+        for pr in self._procs:
+            try:
+                pr.wait(timeout=60)
+            except subprocess.TimeoutExpired:
+                pr.kill()

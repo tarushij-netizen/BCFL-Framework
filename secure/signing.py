@@ -42,9 +42,15 @@ def post_message(kind, rnd, author, key, value):
 
 
 class Identity:
-    def __init__(self):
-        self._sk = Ed25519PrivateKey.generate()
+    def __init__(self, private=None):
+        """private: 32 raw bytes of an existing key (C2: a client's round key, made in its own
+        process); None makes a new one."""
+        self._sk = Ed25519PrivateKey.generate() if private is None else Ed25519PrivateKey.from_private_bytes(private)
         self.pk = self._sk.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+
+    def private_bytes(self):
+        return self._sk.private_bytes(serialization.Encoding.Raw, serialization.PrivateFormat.Raw,
+                                      serialization.NoEncryption())
 
     def sign(self, msg):
         return self._sk.sign(msg)

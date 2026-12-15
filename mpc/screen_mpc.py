@@ -61,9 +61,13 @@ class MPCScreening:
                  log_dir=None, observers=0, zk=False, link=False):
         """observers (Phase 4): number of committee observer clients that receive the same
         authenticated outputs as the coordinator (normally one per committee member).
-        link (C2): the inputs are anonymous slots; each client also inputs its collusion tag and
-        rho, the MPC reveals h = Poseidon(8, tag, rho) for the chain check, and the collusion
-        check links rounds by tag inside the MPC (BN254 field)."""
+        link (C2): the inputs are anonymous slots and the collusion check links rounds by each
+        client's secret tag inside the MPC (BN254 field). The tags never pass through here: each
+        client shares tag and rho among the committee members, and every member runs its own MPC
+        party (party_command) and inputs its shares, and is an observer client itself. This side
+        then only starts after the members' parties are up (start waits for them), and two
+        callbacks reach the members: feed(round) before each MPC round (the members input their
+        shares) and observe(stage, count) after each output (what every member received)."""
         self.n, self.k, self.c, self.window = n, k, c, window
         self.parties = parties
         self.root = os.path.abspath(root or os.environ.get("BCFL_MPSPDZ", ""))
@@ -75,9 +79,14 @@ class MPCScreening:
         self.binary = binary
         self.args = [str(n), str(k), str(c), str(window), repr(float(sim)), repr(float(mag)),
                      repr(float(class_mad)), repr(float(coll_thr)), str(int(group)), str(int(observers)),
-                     str(int(bool(zk))), str(int(bool(link)))]
+                     str(int(bool(zk))), str(int(bool(link)))] + ([str(parties)] if link else [])
         self.zk = bool(zk)
         self.link = bool(link)
+        self.external = bool(link)       # parties and observers run in the committee members' processes
+        self.feed = None                 # link: callable(round) -> members input their shares
+        self.closed_early = set()        # rounds the coordinator closed in the MPC before screening
+        self.observe = None              # link: callable(stage, count) -> [what each member received]
+        self.current_round = None
         self.stage = None           # None | "begun" (waiting for pub2) | "decided" (waiting for the accepted set)
         self.observers = int(observers)
         self.last_observed = []     # what each observer received in the last decide / sum_accepted
@@ -132,10 +141,31 @@ class MPCScreening:
         subprocess.run([openssl, "rehash", pd], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         open(marker, "w").write("certificates with subjectAltName, made by mpc/screen_mpc.py\n")
 
+    def party_command(self, p):
+        """(argv, cwd) of MPC party p, for the committee member that runs it (link mode): party
+        inputs (the member's tag and rho shares) are read from its stdin (-I)."""
+        return ([f"./{self.binary}", "-N", str(self.parties), "-p", str(p), "-pn", str(self.party_port),
+                 "-h", "localhost", "-I", "-P", str(BN254_R), self.prog], self.root)
+
+    def prepare(self):
+        """Compile and make the certificates (link mode: before the members start their parties)."""
+        self._compile()
+        self._certs()
+        return self
+
     def start(self):
         self._compile()
         self._certs()
         lib = _load_client_lib(self.root)
+        if self.external:
+            self._wait_for_parties()
+            hosts = ["localhost"] * self.parties
+            with _cwd(self.root):
+                self.clients = [lib.Client(hosts, self.port, i) for i in range(self.n)]
+                self.coord = lib.Client(hosts, self.port, self.n)
+            self._lib = lib
+            atexit.register(self.stop)
+            return self
         for p in range(self.parties):
             os.makedirs(self.log_dir, exist_ok=True)
             out = open(os.path.join(self.log_dir, f"party{p}.log"), "w")
@@ -166,6 +196,15 @@ class MPCScreening:
 
     def _wait_for_parties(self, timeout=180.0):
         deadline = time.time() + timeout
+        while self.external:                    # the members' parties: wait for their ports
+            if self._ports_listening() is not False:
+                if self._ports_listening() is None:
+                    time.sleep(5.0)
+                return
+            if time.time() > deadline:
+                raise RuntimeError(f"the committee's MPC parties did not open ports {self.port}.."
+                                   f"{self.port + self.parties - 1} within {timeout:.0f}s")
+            time.sleep(0.5)
         while True:
             dead = [p for p, proc in enumerate(self.procs) if proc.poll() is not None]
             if dead:
@@ -198,15 +237,14 @@ class MPCScreening:
     def prime(self):
         return int(self.coord.domain.modulus)
 
-    def begin(self, sketches_int, q_int, weights, present=None, mus=None, links=None):
+    def begin(self, sketches_int, q_int, weights, present=None, mus=None):
         """Inputs of one round. sketches_int: n x k signed ints (24 fractional bits); q_int: n x c
         squared class-row norms (48 fractional bits); weights: public reputation weights (or None);
-        present: clients in this round's qualified set; mus: n x 2 masks (Phase 5, zk=True);
-        links: n x 2 [tag, rho] (C2, link=True).
+        present: clients in this round's qualified set; mus: n x 2 masks (Phase 5, zk=True).
         With zk, returns what the MPC drew and computed for the binding: {"coef": K+C ints,
         "V1": [n], "V2": [n], "in_range": [n]} (V mod p), as the coordinator received it; with
-        link also "link": [n] values h = Poseidon(8, tag, rho); each observer's copy is in
-        self.last_observed_zk."""
+        link also "link": [n] values h = Poseidon(8, tag, rho) and "cm": [parties][n] share
+        commitments; each observer's copy is in self.last_observed_zk."""
         self._t0 = time.perf_counter()
         n = self.n
         self._present = [True] * n if present is None else [bool(p) for p in present]
@@ -215,6 +253,8 @@ class MPCScreening:
         w = [1.0] * n if weights is None else [max(float(x), 1e-12) for x in weights]
         winv = [int(round((1 << FRAC_BITS) / x)) for x in w]
         self._send_public([1] + winv + [int(p) for p in self._present])
+        if self.link:
+            self.feed(self.current_round)       # every member's party inputs its tag/rho shares
         for i in range(n):
             if not self._present[i]:
                 continue
@@ -223,14 +263,12 @@ class MPCScreening:
                 vals += [int(x) for x in q_int[i]]
             if self.zk:
                 vals += [int(m) for m in mus[i]]
-            if self.link:
-                vals += [int(v) for v in links[i]]
             self.clients[i].send_private_inputs(vals)
         self.stage = "begun"
         if not self.zk and not self.link:
             return None
         nzk = (self.k + self.c + 3 * n) if self.zk else 0
-        cnt = nzk + (n if self.link else 0)
+        cnt = nzk + ((1 + self.parties) * n if self.link else 0)
         p = self.prime
 
         def parse(out):
@@ -243,9 +281,15 @@ class MPCScreening:
                        "in_range": [int(rest[3 * i + 2]) % p == 1 for i in range(n)]}
             if self.link:
                 res["link"] = [int(v) % p for v in out[nzk:nzk + n]]
+                res["cm"] = [[int(v) % p for v in out[nzk + n * (1 + q):nzk + n * (2 + q)]]
+                             for q in range(self.parties)]
             return res
+        self.last_begin_count = cnt
         res = parse(self.coord.receive_outputs(cnt))
-        self.last_observed_zk = [parse(o.receive_outputs(cnt)) for o in self.obs]
+        if self.external:
+            self.last_observed_zk = [parse(o) for o in self.observe("begin", cnt)]
+        else:
+            self.last_observed_zk = [parse(o.receive_outputs(cnt)) for o in self.obs]
         return res
 
     def finish(self, judged, coll_active, valid=None):
@@ -258,8 +302,13 @@ class MPCScreening:
         lo, hi = (m - 1) // 2, m // 2
         self._send_public([int(coll_active), lo, hi] + [int(bool(j) and l) for j, l in zip(judged, live)]
                           + [int(v) for v in valid])
-        out = self.coord.receive_outputs(3 * n)
-        self.last_observed = [o.receive_outputs(3 * n) for o in self.obs]
+        cnt = (4 if self.link else 3) * n
+        out = self.coord.receive_outputs(cnt)
+        if self.external:
+            self.last_observed = self.observe("decide", cnt)
+        else:
+            self.last_observed = [o.receive_outputs(cnt) for o in self.obs]
+        self.last_present = out[3 * n:] if self.link else None
         self.stage = "decided"
         self.pending = True             # the program now waits for the accepted set
         return out[:n], out[n:2 * n], out[2 * n:]
@@ -272,6 +321,7 @@ class MPCScreening:
         """If a round was stopped part way, close it in the MPC (nobody accepted)."""
         if self.stage == "begun":
             self.finish([False] * self.n, False, [False] * self.n)
+            self.closed_early.add(getattr(self, "current_round", None))   # its outputs are no verdicts
         if getattr(self, "pending", False):
             self.sum_accepted([])
 
@@ -281,7 +331,10 @@ class MPCScreening:
         acc = set(accepted)
         self._send_public([1 if i in acc else 0 for i in range(self.n)])
         total = np.array(self.coord.receive_outputs(self.k), dtype=np.int64)
-        self.last_observed_total = [np.array(o.receive_outputs(self.k), dtype=np.int64) for o in self.obs]
+        if self.external:
+            self.last_observed_total = [np.array(o, dtype=np.int64) for o in self.observe("total", self.k)]
+        else:
+            self.last_observed_total = [np.array(o.receive_outputs(self.k), dtype=np.int64) for o in self.obs]
         self.last_seconds = time.perf_counter() - self._t0
         self.total_seconds += self.last_seconds
         self.rounds += 1

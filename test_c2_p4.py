@@ -1,19 +1,25 @@
 """
-C2 hardening, Phase 3c: the collusion check over anonymous slots, linked by secret tag inside the
-committee MPC (mpc/bcfl_screen.mpc with LINK=1, BN254 field), with AnonLedger on the local chain and
-real Groth16 proofs. Synthetic sketches-friendly updates (no training).
+C2 hardening, Phase 4: every client and every committee member is its own OS process
+(chainfl/c2agent.py, driven by chainfl/anonprocs.py). The clients' secrets, states, tags and rho
+stay in their processes; each member runs its own MPC party (private input: the tag/rho shares it
+got straight from the clients) and its own observer, and posts the verdict root from its own
+account, computed from its own MPC outputs and the chain. The collusion check over anonymous slots
+is linked by secret tag inside the MPC (BN254 field), with AnonLedger on the local chain and real
+Groth16 proofs. Synthetic sketch-friendly updates (no training).
 
 Eight clients. 0, 1, 2 collude: they push the same hidden direction every round. Honest clients each
-pull their own way (non-IID-like). Client 7 hands the MPC a wrong tag in round 3. Colluder 0
-whitewashes after epoch 0 (new account = new tag).
+pull their own way (non-IID-like). Client 7 secret-shares a wrong tag in round 3. Colluder 0
+whitewashes after epoch 0 (new account = new tag). Member 2 changes a share in round 9.
 
   A  the tag check: honest tags match their chain link commitment; a wrong one is caught
   B  colluders are flagged although their slots change every round, and the MPC's flags equal the
      plaintext collusion rule run on the TRUE identities (which only this test knows)
   C  a new identity is not judged until it has W rounds of history
   D  nothing the MPC reveals links rounds
+  E  separation: who holds what, and the members' own verdicts
+  F  a member that changes a client's share voids the round (no reputation moves)
 
-Needs MP-SPDZ (BCFL_MPSPDZ) and the local chain.   python test_c2_p3c.py
+Needs MP-SPDZ (BCFL_MPSPDZ) and the local chain.   python test_c2_p4.py
 """
 import glob
 import os
@@ -32,7 +38,7 @@ if "client.clients" not in sys.modules:
         sys.modules["client.clients"] = stub
 
 from chainfl import zkstate as Z                                    # noqa: E402
-from chainfl.anonsystem import AnonSystem                          # noqa: E402
+from chainfl.anonprocs import ProcessAnonSystem                   # noqa: E402
 from chainfl.beacon import BeaconCommittee                         # noqa: E402
 from chainfl.chainboard import ChainBoard                          # noqa: E402
 from server.aggregation_alg.sketchSecAgg import sketchSecAggAggregator   # noqa: E402
@@ -49,9 +55,10 @@ def check(name, cond, detail=""):
 
 N, COLL, W, THR, GROUP = 8, [0, 1, 2], 3, 0.5, 3
 ROUNDS = 10
-DUMP = "results/c2p3c/dump"
+DUMP = "results/c2p4/dump"
+BAD_MEMBER, BAD_ROUND = 2, 9
 shutil.rmtree(DUMP, ignore_errors=True)
-anon = AnonSystem(N, malicious=COLL, out_prefix="results/c2p3c/test", probation=0)
+anon = ProcessAnonSystem(N, malicious=COLL, out_prefix="results/c2p4/test", probation=0)
 ag = sketchSecAggAggregator(sketch_dim=16, secagg="hardened", reputation=True, seed=11, screening="mpc",
                             collusion_check=True, collusion_window=W, collusion_threshold=THR,
                             collusion_group=GROUP, dump_screening=DUMP)
@@ -87,23 +94,28 @@ for r in range(ROUNDS):
     if r == 5:                                # colluder 0 whitewashes: new account, new tag
         anon.rejoin(0)
         ident[0] += 1
+    if r == 3:                                # client 7 shares a tag its upload proof does not bind
+        anon.cheat(7, 3, "bad_tag")
+    if r == BAD_ROUND:                        # member 2 inputs a changed tag share for slot 0
+        anon.corrupt_member(BAD_MEMBER, BAD_ROUND)
+    reps_before = [anon.rep_of(c) for c in range(N)]
     slots = anon.begin_round(r)
     ag.anon_slots = slots
-    if r == 3:                                # client 7 gives the MPC a tag its proof does not bind
-        s7 = slots.slot_of(7)
-        ag.link_cheat = {s7: (Z.collusion_tag(Z.rand_field()), slots.rhos[s7])}
     ag.aggregate(models_for(r))
-    ag.link_cheat = None
-    anon.end_round(r, slots, ag.last_checks_accepted)
+    acc = list(ag.last_checks_accepted) if ag.last_checks_accepted is not None else None
+    anon.end_round(r, slots, acc)
+    anon.view.sync()
+    vt = anon.view.vtrees[r]
     log.append(dict(rnd=r, order=list(slots.order), coll=list(ag.last_collusion_rejected),
                     link=list(ag.last_link_rejected), ident=dict(ident), sum=ag.last_sum_check,
-                    obs=[o["link"] for o in ag.mpc.last_observed_zk]))
+                    obs=[o["link"] for o in ag.mpc.last_observed_zk], acc=acc, nuls=list(slots.nullifiers),
+                    vt=vt, aborted=list(ag.last_alarms) if acc is None else None, reps=reps_before))
     print(f"  round {r}: collusion flags {log[-1]['coll']}, tag mismatch {log[-1]['link']}", flush=True)
 
 # =========================================================================== A
 print("\nA. tag check")
 check("honest rounds: every slot's MPC tag hash equals its chain link commitment",
-      all(not x["link"] for x in log if x["rnd"] != 3))
+      all(not x["link"] for x in log[:BAD_ROUND] if x["rnd"] != 3))
 check("round 3: client 7's wrong tag is caught and it is left out of the round", log[3]["link"] == [7])
 check("all 5 committee observers received the same hashes (they attest them)",
       all(all(o == x["obs"][0] for o in x["obs"]) for x in log))
@@ -113,7 +125,7 @@ print("\nB. colluders on anonymous slots, MPC vs the rule on true identities")
 dumps = sorted(glob.glob(os.path.join(DUMP, "round_*.npz")))
 hist = []                                   # per round: {(client, identity): unit vector} and present set
 ref_flags = []
-for x, f in zip(log, dumps):
+for x, f in zip(log[:BAD_ROUND], dumps):
     z = np.load(f)
     V = z["sketches"]                        # per slot, unweighted float sketches
     order = x["order"]
@@ -139,7 +151,7 @@ for x, f in zip(log, dumps):
             if partners >= GROUP - 1:
                 flags.append(k[0])
     ref_flags.append(sorted(flags))
-mpc_flags = [sorted(x["coll"]) for x in log]
+mpc_flags = [sorted(x["coll"]) for x in log[:BAD_ROUND]]
 check("MPC collusion flags = the plaintext rule on true identities, every round", mpc_flags == ref_flags,
       f"MPC {mpc_flags} vs ref {ref_flags}")
 check("colluders flagged once the window is full (rounds 2-4), though slots change every round",
@@ -147,13 +159,16 @@ check("colluders flagged once the window is full (rounds 2-4), though slots chan
 check("rounds 5-6: only 1 and 2 have W rounds of history -- a group of 2 < GROUP = 3 is not flagged "
       "(the rule's own behaviour, same as on true identities)", all(not x["coll"] for x in log[5:7]))
 check("no honest client is ever flagged", all(set(x["coll"]) <= set(COLL) for x in log))
+check(f"round {BAD_ROUND}: the changed share also breaks that slot's tag hash (it is the member, not the "
+      "client: the share commitment shows it)", len(log[BAD_ROUND]["link"]) == 1)
 
 # =========================================================================== C
 print("\nC. a new identity")
 check("colluder 0 flagged in rounds 2-4 with its first account", all(0 in x["coll"] for x in log[2:5]))
 check("after whitewashing (round 5) its new tag has no history: not judged in rounds 5, 6",
       all(0 not in x["coll"] for x in log[5:7]))
-check("... and flagged again from round 7 (W rounds with the new tag)", all(0 in x["coll"] for x in log[7:]))
+check("... and flagged again from round 7 (W rounds with the new tag)",
+      all(0 in x["coll"] for x in log[7:BAD_ROUND]))
 check("client 7's broken history: not judged until it has W valid rounds again (harmless, it is honest)",
       all(7 not in x["coll"] for x in log))
 
@@ -161,9 +176,51 @@ check("client 7's broken history: not judged until it has W valid rounds again (
 print("\nD. what is revealed")
 check("the MPC reveals per round only the tag hashes (= the public link commitments) and the verdict "
       "bits; link commitments never repeat across rounds",
-      len({h for x in log for h in x["obs"][0]}) == sum(len(x["obs"][0]) for x in log))
-check("every kept round passes the sum check", all(x["sum"] is True for x in log if x["rnd"] != 3 or x["sum"]))
+      len({h for x in log for h in x["obs"][0][:len(x["order"])]}) == sum(len(x["order"]) for x in log))
+check("every kept round passes the sum check", all(x["sum"] is True for x in log[:BAD_ROUND]))
+
+# =========================================================================== E
+print("\nE. separation")
+check("the coordinator holds no client secret: no wallets, and the slots carry no tag or rho",
+      not hasattr(anon, "wallets") and all(not getattr(x, "tags", None) for x in [ag.anon_slots]))
+pids = {pr.pid for pr in anon._procs}
+check("13 separate agent processes (8 clients, 5 members), none of them this one",
+      len(pids) == 13 and os.getpid() not in pids)
+check("each member's MPC party is its own child process (the coordinator started no party)",
+      not ag.mpc.procs)
+from brownie import web3                                            # noqa: E402
+voters = {}
+for ev in anon.ledger.events.get_sequence(0, web3.eth.block_number, "VerdictVote"):
+    voters.setdefault(int(ev.args.round), set()).add(str(ev.args.member))
+maddr = {str(p.hello["address"]) for p in anon.members}
+check("verdict roots are posted by the members' own accounts (threshold reached every round)",
+      all(len(voters.get(r, ())) >= 3 and voters[r] <= maddr for r in range(ROUNDS)))
+ok = True
+for x in log[:BAD_ROUND]:
+    want = {x["nuls"][s]: (Z.ACCEPTED if s in set(x["acc"]) else Z.REJECTED) for s in range(len(x["nuls"]))}
+    got = {n: x["vt"].lookup(n)[0] for n in x["nuls"]}
+    ok &= want == got
+check("the members' verdicts (from their own MPC outputs + chain) equal the screening's accepted set", ok)
+
+# =========================================================================== F
+print("\nF. a member that changes a share")
+xb = log[BAD_ROUND]
+check(f"round {BAD_ROUND}: member {BAD_MEMBER}'s changed share is caught and the round is discarded",
+      bool(xb["aborted"]), str(xb["aborted"]))
+check("the members posted a void verdict root (the empty tree): every upload is absent",
+      xb["vt"].root == Z.VerdictTree({}).root)
+e0 = (BAD_ROUND // Z.E) * Z.E
+want, moved = [], 0
+for c in range(N):
+    rep = int(round(log[e0]["reps"][c] * Z.SCALE))
+    for x in log[e0:BAD_ROUND + 1]:
+        v = x["vt"].lookup(x["nuls"][x["order"].index(c)])[0]
+        rep = Z.rep_step(rep, v)
+    want.append(rep)
+got = [int(round(anon.rep_of(c) * Z.SCALE)) for c in range(N)]
+check(f"the epoch update counts round {BAD_ROUND} as absent for everyone: each client's new reputation "
+      "is its chain verdicts of the other rounds applied to its old one", got == want, f"{got}")
 print(f"  MPC time per round: mean {ag.mpc.total_seconds / max(ag.mpc.rounds, 1):.1f}s")
-ag.mpc.stop()
+anon.shutdown()
 print(f"\n{passed}/{total} passed")
 sys.exit(0 if passed == total else 1)

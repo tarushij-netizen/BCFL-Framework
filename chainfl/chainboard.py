@@ -35,6 +35,9 @@ class ChainBoard(MemoryBoard):
         return self.members[m - 1]
 
     def _tx(self, label, fn, *args, sender):
+        if hasattr(sender, "agent_tx"):                  # Phase 4: the member's own process sends it
+            self.inc.gas.setdefault(label, []).append(sender.agent_tx(fn.abi["name"], list(args)))
+            return
         self.inc._gas(label, fn(*args, {"from": sender, "silent": True}))
 
     def _on_post(self, kind, rnd, author, key, value):

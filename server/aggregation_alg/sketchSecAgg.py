@@ -293,7 +293,7 @@ class sketchSecAggAggregator(_PoolMixin, ServerAggregator):
         self._tiers = None
         self.last_checks_accepted = []   # slots that passed every check this round (= C2 verdicts)
         self.last_link_rejected = []     # C2: slots whose MPC tag did not match their chain link commitment
-        self.link_cheat = None
+        self._member_fault = []
         self.k = sketch_dim
         self.similarity_threshold = similarity_threshold
         self.magnitude_ratio = magnitude_ratio
@@ -424,12 +424,9 @@ class sketchSecAggAggregator(_PoolMixin, ServerAggregator):
         present = [i not in absent for i in range(n)]
         zr = getattr(self, "_zk_round", None)
         mus = [zr.mpc_masks(i) if (zr is not None and present[i] and i in zr._sec) else [0, 0] for i in range(n)]
-        links = None
-        if self.mpc.link:                                # C2: each client inputs its own tag and rho
-            sl = self.anon_slots
-            links = [[sl.tags[i], sl.rhos[i]] if present[i] else [0, 0] for i in range(n)]
-            links = self._link_inputs(links)
-        outs = self.mpc.begin(sketch_ints, q_ints, weights, present, mus if self.mpc.zk else None, links)
+        if self.mpc.link:                                # C2: the members input the tag shares
+            self.mpc.current_round = self.round
+        outs = self.mpc.begin(sketch_ints, q_ints, weights, present, mus if self.mpc.zk else None)
         valid = None
         if self.mpc.zk and self._zk_hook is not None:
             valid = self._zk_hook(outs)
@@ -869,21 +866,26 @@ class sketchSecAggAggregator(_PoolMixin, ServerAggregator):
                                     self.collusion_threshold, self.collusion_group,
                                     parties=self.beacon_n,
                                     observers=len(self.beacon.members) if self.relay is not None else 0,
-                                    zk=self.secagg_zk, link=self.anon is not None).start()
-
-    def _link_inputs(self, links):
-        """C2 test hook: what each slot hands the MPC as [tag, rho] (honest: its own)."""
-        cheat = getattr(self, "link_cheat", None)       # {slot: (tag, rho)} set by a test
-        if cheat:
-            links = [list(cheat.get(i, v)) for i, v in enumerate(links)]
-        return links
+                                    zk=self.secagg_zk, link=self.anon is not None)
+            if self.anon is not None:
+                # C2: the committee members run the MPC parties and observers in their own processes
+                if not hasattr(self.anon, "attach_mpc"):
+                    raise ValueError("C2 with MPC screening needs the members as processes (ProcessAnonSystem)")
+                self.anon.attach_mpc(self.mpc)
+            else:
+                self.mpc.start()
 
     def _link_check(self, outs, present):
-        """C2: h = Poseidon(8, tag, rho) revealed by the MPC must equal the linkCommit of the slot's
-        upload proof on chain; the committee members attest what they received. A mismatch: the
-        client gave the MPC another tag than the one bound to its secret -> not valid this round."""
+        """C2: each slot's tag and rho reach the MPC as shares input by the committee members.
+        cm[p][i] = Poseidon(11, share, share, salt) must equal the commitment client i bound on
+        chain (its round-key hash): otherwise member p changed the share, and the round is void.
+        h = Poseidon(8, tag, rho) must equal the slot's linkCommit on chain: otherwise the client
+        shared another tag than the one bound to its secret, and the slot is not valid."""
         sl = self.anon_slots
         h = outs["link"]
+        self._member_fault = [(p, i) for p, cms in enumerate(outs["cm"]) for i in range(len(h))
+                              if present[i] and sl.share_commits.get(i) is not None
+                              and int(cms[i]) != int(sl.share_commits[i][p])]
         ok = [bool(present[i]) and int(h[i]) == int(sl.links[i]) for i in range(len(h))]
         self.last_link_rejected = [i for i in range(len(h)) if present[i] and not ok[i]]
         self._link_outs = [int(x) for x in h]
@@ -971,6 +973,7 @@ class sketchSecAggAggregator(_PoolMixin, ServerAggregator):
         self.last_alarms, self.last_privacy_breach = [], None
         self.last_checks_accepted = []
         self.last_link_rejected = []
+        self._member_fault = []
         self._link_outs = None
         self._zk_outs, self._zk_round = None, None
         board = self.relay if self.relay is not None else self.board
@@ -1087,6 +1090,11 @@ class sketchSecAggAggregator(_PoolMixin, ServerAggregator):
         self._verdict_bits = None
         accepted, sims, ratios = self._decide(float_sketches, profiles, n, sketches, weights,
                                               absent=set(absent) | zk_out)
+        if self._member_fault:                          # C2: a member changed a client's tag share
+            p, i = self._member_fault[0]
+            return self._abort_round(rnd, [f"member {p + 1} input a tag share of slot {i} that differs from "
+                                           f"the one the client committed to"], t0,
+                                     "a committee member changed a client's tag share")
         if zr is not None:
             self.last_zk_rejected = sorted(zk_out | self._zk_invalid)
             self.zk_rejections += len(self.last_zk_rejected)
