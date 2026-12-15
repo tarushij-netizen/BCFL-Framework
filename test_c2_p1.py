@@ -12,6 +12,8 @@ C2 hardening, Phase 1: the anonymous-reputation circuits (zk/circuits) and their
   F  the Solidity verifiers from the ceremony, on an EVM: accept / reject and gas
 
 Run from the repo root:  python test_c2_p1.py
+(BCFL_BENCH=5 python test_c2_p1.py: also proves each circuit 5 times, one at a time, and writes
+results/c2eval/proving.csv: constraints, mean / sd proving time, verifier gas)
 (needs zk/node_modules, zk/build from zk/scripts/build.sh and the keys from zk/scripts/ceremony.sh)
 """
 import json
@@ -364,6 +366,29 @@ check("all four verifiers compile", evm.get("ok"), evm.get("compiler", "") or st
 for c, v in evm.get("circuits", {}).items():
     check(f"{c}: on-chain verifier accepts the proof, rejects a changed public input",
           v["accepts"] and v["rejectsChangedInput"], f"verifyProof {v['verifyGas']:,} gas, deploy {v['deployGas']:,}")
+
+bench = int(os.environ.get("BCFL_BENCH", "0"))      # C2 evaluation: proving time, one proof at a time
+if bench:
+    import csv
+    import statistics
+    out = os.environ.get("BCFL_BENCH_OUT", os.path.join(HERE, "results", "c2eval", "proving.csv"))
+    os.makedirs(os.path.dirname(out), exist_ok=True)
+    cons = {}
+    for c in cases:
+        info = subprocess.run(["npx", "snarkjs", "r1cs", "info", os.path.join(HERE, "zk", "build", c + ".r1cs")],
+                              cwd=os.path.join(HERE, "zk"), capture_output=True, text=True)
+        info = info.stdout + info.stderr
+        cons[c] = next((ln.split(":")[-1].strip() for ln in info.splitlines() if "# of Constraints" in ln), "")
+    with open(out, "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["circuit", "constraints", "proofs", "prove_s_mean", "prove_s_sd", "verify_gas"])
+        for c, inp in cases.items():
+            ts = [g.prove(c, inp)[2] / 1000 for _ in range(bench)]
+            w.writerow([c, cons[c], bench, f"{statistics.mean(ts):.2f}",
+                        f"{statistics.stdev(ts) if len(ts) > 1 else 0:.2f}",
+                        evm.get("circuits", {}).get(c, {}).get("verifyGas", "")])
+            print(f"  bench {c}: {statistics.mean(ts):.2f} s over {bench} proofs")
+    print(f"  wrote {out}")
 
 print(f"\n{passed}/{total} passed")
 print("proving time (s): " + ", ".join(f"{c} {ms / 1000:.1f}" for c, ms in timing.items()))

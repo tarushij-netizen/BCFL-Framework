@@ -17,7 +17,7 @@ Blocks
   protocol  attacks on the protocol itself against the full system, IID, seeds 1-3, 20 rounds:
             commitlie (C1 lie, Phase 5), badshare and badreveal (Phase 3), split_accepted and
             wrong_model (malicious server, Phase 4).
-  chain     the full system on the local chain (--onchain), 5 rounds, seed 1: gas per round.
+  chain     the full system on the local chain (--onchain, C2, MPC screening), 5 rounds, seed 1: gas.
   cost      time per round (training, aggregation, secure aggregation, proofs, MPC): IID, no
             attack, 10 rounds, seed 1, for FedAvg, Median, Krum, the full system and the full
             system with MPC screening. Runs one at a time, so the timings are not shared with
@@ -67,8 +67,9 @@ def jobs(rounds_main=30, rounds_proto=20, seeds=SEEDS):
     for (pa, extra), seed in itertools.product(proto.items(), seeds):
         out.append(dict(block="protocol", name=f"iid_{pa}_full_s{seed}", rounds=rounds_proto, mpc=False,
                         args=FULL + extra + ["--seed", str(seed)]))
-    out.append(dict(block="chain", name="iid_none_full_onchain_s1", rounds=5, mpc=False,
-                    args=FULL + attack_args("none") + ["--seed", "1", "--onchain"]))
+    # C2 (--onchain) screens inside the committee MPC (Phase 4: the members' own verdicts)
+    out.append(dict(block="chain", name="iid_none_fullmpc_onchain_s1", rounds=5, mpc=True,
+                    args=FULL + ["--screening", "mpc"] + attack_args("none") + ["--seed", "1", "--onchain"]))
     for dfn in ("fedavg", "median", "krum", "full", "fullmpc"):
         extra = DEF["full"] + ["--screening", "mpc"] if dfn == "fullmpc" else DEF[dfn]
         out.append(dict(block="cost", name=f"iid_none_{dfn}_s1", rounds=10, mpc=True,

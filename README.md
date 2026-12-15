@@ -120,7 +120,9 @@ outputs. Rewards vest over 3 epochs and are paid by tier x accepted
 rounds; stakes come back on exit only with good reputation. Details, parameters, gas and the trusted
 setup: `zk/README.md`. Tests: `python test_c2_p1.py` (circuits), `python test_c2_p2.py` (ledger,
 Anvil), `python test_c2_p3.py` (hardened round on slots), `python test_c2_p4.py` (separate processes,
-MPC collusion check by tag from the clients' shares; needs BCFL_MPSPDZ).
+MPC collusion check by tag from the clients' shares; needs BCFL_MPSPDZ). Evaluation:
+`python c2_eval.py` (all attacks, IID / non-IID, 3 seeds, whitewash, Sybil, on-off, sleeper,
+collusion), `python summarize_c2.py` (tables incl. linkage attacks and cost, `results/c2eval/summary.md`).
 
 ### C1 Phase 3: verifiable mask shares (Feldman VSS)
 `--secagg hardened` shares each client's mask key and self-mask seed with Feldman VSS

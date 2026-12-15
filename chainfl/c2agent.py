@@ -286,8 +286,14 @@ class MemberAgent(_Agent):
         self.party.stdin.write(" ".join(str(x) for x in tags + rhos + salts) + "\n")
         self.party.stdin.flush()
         self.cur = rnd
-        self.rounds[rnd] = {"nuls": nuls, "commits": commits}
+        self.rounds[rnd] = {"nuls": nuls, "commits": commits, "shares": [tags, rhos, salts]}
         return True
+
+    def op_received(self, rnd):
+        """Evaluation only (a member colluding with the server): the shares this member input in
+        round rnd, per slot: [tag shares], [rho shares], [salts]."""
+        info = self.rounds.get(int(rnd))
+        return None if info is None else [[int(x) for x in v] for v in info["shares"]]
 
     def op_observe(self, stage, count):
         out = [int(x) for x in self.obs.receive_outputs(count)]

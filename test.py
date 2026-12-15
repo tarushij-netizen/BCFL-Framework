@@ -88,6 +88,9 @@ if __name__=="__main__":
     parser.add_argument('--attack-period', type=int, default=5)
     parser.add_argument('--sybil', type=int, default=0,
                         help="C2: attacker registers this many extra idle accounts (never upload) to farm rewards")
+    parser.add_argument('--c2-dump', default=None,
+                        help="C2 evaluation: directory for each round's adversary view (chain, MPC outputs, "
+                             "two members' shares) and the ground truth, for c2_linkage.py")
     parser.add_argument('--whitewash', action='store_true',
                         help="repsketch: an attacker below --rep-tau re-registers as a new identity (fresh reputation)")
     parser.add_argument('--rounds', type=int, default=None, help="Override communication rounds")
@@ -119,6 +122,7 @@ if __name__=="__main__":
     global_args['attack_period'] = args.attack_period
     global_args['whitewash'] = args.whitewash
     global_args['sybil'] = args.sybil
+    global_args['c2_dump'] = args.c2_dump
     global_args['backdoor_target'] = args.backdoor_target
     global_args['poison_frac'] = args.poison_frac
     if args.no_client_test:

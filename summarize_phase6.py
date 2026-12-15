@@ -145,7 +145,8 @@ for dfn in ("fedavg", "median", "krum", "full", "fullmpc"):
              f"{mean('aggregate_s'):.2f} | {mean('zk_s'):.2f} | {mean('mpc_s'):.2f} |")
 emit()
 
-gas = sorted(glob.glob(os.path.join(root, "chain", "*_gas.csv")))
+gas = sorted(glob.glob(os.path.join(root, "chain", "*_gas.csv")),
+             key=lambda p: ("fullmpc" not in p, p))   # the current C2 run first (an older one may be left)
 if gas:
     emit("## Gas on the local chain (full system, --onchain)\n")
     rows = load(gas[0])

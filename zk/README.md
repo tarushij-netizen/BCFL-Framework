@@ -271,7 +271,7 @@ in the MPC before screening, or that never reached the MPC, gets the void root.
 | `test_c2_p1.py` | circuits | 53/53 |
 | `test_c2_p2.py` | ledger | 54/54 |
 | `test_c2_p3.py` | hardened round on slots, in-process, plaintext screening | 18/18 |
-| `test_c2_p4.py` | 13 processes, MPC tag linking from shares, members' own verdicts, a cheating client and a cheating member, cost report | 23/23 |
+| `test_c2_p4.py` | 13 processes, MPC tag linking from shares, members' own verdicts, a cheating client and a cheating member, cost report, adversary-view dump and linkage attacks | 26/26 |
 
 `test_c2_p4.py` (8 clients, 3 colluders, 10 rounds, one whitewash): the MPC's collusion flags equal
 the plaintext rule on the true identities in every round; client 7's wrong tag (round 3) is caught;
@@ -286,3 +286,54 @@ clients prove in parallel; on one machine they share its cores, so a proof there
 a client's own device. Proving time per circuit on its own is measured by `test_c2_p1.py`.
 
 C1 `test_phase1-5.py` all still pass: 28, 17, 28, 18 and 17 checks.
+
+# Phase 5: evaluation (`c2_eval.py`, `c2_linkage.py`, `summarize_c2.py`)
+
+All runs: FashionMNIST, 10 clients (3 attackers), 30 rounds (6 epochs), the full system with C2
+(`--onchain`, MPC screening, collusion check, Phase 4 processes). They run one at a time, and a
+run that is already finished is skipped.
+
+| block | runs | what |
+|---|---|---|
+| main | 24 | none / signflip / labelflip / backdoor × IID / non-IID × seeds 1-3, next to Phase 6's fedavg, median, krum and the non-anonymous full system |
+| c2attack | 21 | non-IID × seeds 1-3: whitewash (labelflip, probation 3), Sybil (backdoor + 3 idle accounts), on-off (labelflip, period 5), sleeper (signflip after 10 rounds), backdoor without the collusion check, stealthy colluding backdoor (20% poisoned) with and without it |
+| bench | – | each circuit proved 5 times, one at a time (`BCFL_BENCH=5 python test_c2_p1.py`) |
+
+**Linkage attacks.** Every run writes its adversary view per round (`--c2-dump`). The view holds
+what the chain and the MPC make public, the beacon's sketch seed, the shares that 2 colluding
+members (t − 1) input, and the ground truth (client, account), which only the evaluation reads.
+`c2_linkage.py` links each upload to the round before, using these views:
+
+- **C1 (identities public):** the old system, where an upload carries its client's name.
+- **Tier only.**
+- **Chain + MPC:** tier, revealed decision bits and verdict, and a nearest-neighbour search over
+  every revealed field element.
+- **+ 2 colluding members:** adds their tag and ρ shares.
+- **Plaintext screening:** the sketches mapped back to model space with each round's (h, s), and
+  the class profiles, matched one-to-one inside the tier constraint. This is what the server would
+  see if screening ran outside the MPC.
+
+The baseline is a random guess. Reported per attack: accuracy and the anonymity set.
+
+**Cost.** The cost tables give gas per operation, and proving time in two forms: alone (bench) and
+in the runs, where all clients prove at once on one machine. They also give the C2 wall time per
+round and the MPC time.
+
+```
+export BCFL_MPSPDZ=~/MP-SPDZ
+python c2_eval.py --smoke
+python c2_eval.py --list
+python c2_eval.py
+python summarize_c2.py
+```
+
+`test_c2_p4.py` (26/26) now also checks the view dump, and runs the linkage attacks on its own
+run. The tag, decision bits and verdict link ≈ 0.24 of uploads (random 0.13). The revealed field
+values and the members' shares add nothing. Back-projected plaintext sketches would link 0.48.
+
+**Proving alone** (cloud, 2 cores, 2 proofs each): join 0.6 s, upload 0.8 s, update 3.7 s, claim
+1.7 s. In a run, the 10 clients prove at the same time on one machine: there an upload proof
+takes ≈ 6 s and an update ≈ 28 s.
+
+**Phase 6 chain block:** now `iid_none_fullmpc_onchain_s1` with `--screening mpc`, since C2
+requires it. The old `iid_none_full_onchain_s1` files came from the removed ReputationLedger.

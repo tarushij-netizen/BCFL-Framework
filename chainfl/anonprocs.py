@@ -244,6 +244,47 @@ class ProcessAnonSystem(AnonSystem):
                 if e_ == e2:
                     self._gas("withdraw", send(self.ledger.withdraw, e2, cn, sender=self.relayer))
 
+    # ------------------------------------------------------------------ evaluation: adversary view
+    def dump_view(self, rnd, slots, mpc, out_dir, server=None, colluding_members=(1, 2)):
+        """One JSON per round for c2_linkage.py.
+        public:   what anyone reads on chain (per slot: nullifier, tier, linkCommit, uploadHash,
+                  verdict, share commitments) and what the MPC reveals (tag hashes, share
+                  commitments, ZK binding outputs, the decision bits), in slot order; and the
+                  round's sketch seed (the beacon output), so that the sketches of a plaintext
+                  screening (from --dump-screening) can be compared across rounds.
+        members:  the shares the colluding members (t - 1 = 2 of the 5) input that round.
+        truth:    which client and which of its accounts (0 = first, +1 per whitewash) each slot is
+                  -- known here only because one machine runs every process; no attack may use it."""
+        import json
+        os.makedirs(out_dir, exist_ok=True)
+        self.view.sync()
+        vt = self.view.vtrees.get(rnd)
+        slot = []
+        for s, nul in enumerate(slots.nullifiers):
+            info = self.view.upload_info[(rnd, nul)]
+            slot.append({"nullifier": str(nul), "tier": int(info["tier"]), "linkCommit": str(info["linkCommit"]),
+                         "uploadHash": bytes(info["uploadHash"]).hex(),
+                         "verdict": None if vt is None else int(vt.lookup(nul)[0]),
+                         "shareCommits": [str(c) for c in slots.share_commits.get(s, [])]})
+        seed = getattr(server, "last_sketch_seed", None) if server is not None else None
+        sk = None if seed is None else {"seed": bytes(seed).hex(), "d": int(server.last_d), "k": int(server.k)}
+        out = {"round": rnd, "epoch": rnd // Z.E, "n_slots": len(slot), "slots": slot, "mpc": None,
+               "sketch_params": sk,
+               "members": {}, "truth": {"client": list(slots.order),
+                                        "account": [self.rejoins.get(c, 0) for c in slots.order]}}
+        if mpc is not None and rnd in self._mpc_rounds:
+            zk = mpc.last_observed_zk[0] if getattr(mpc, "last_observed_zk", None) else {}
+            dec = mpc.last_observed[0] if getattr(mpc, "last_observed", None) else []
+            n = mpc.n
+            out["mpc"] = {k: [str(x) for x in zk[k]] for k in ("link", "V1", "V2") if k in zk}
+            out["mpc"]["cm"] = [[str(x) for x in row] for row in zk.get("cm", [])]
+            out["mpc"]["in_range"] = [bool(x) for x in zk.get("in_range", [])]
+            out["mpc"]["decide"] = [int(x) for x in dec[:4 * n]]
+        for m in colluding_members:
+            out["members"][str(m)] = self.members[m - 1].call("received", rnd=rnd)
+        with open(os.path.join(out_dir, f"round_{rnd:03d}.json"), "w") as f:
+            json.dump(out, f)
+
     # ------------------------------------------------------------------ test hooks
     def cheat(self, c, rnd, kind="bad_tag"):
         return self.client_peers[c].call("cheat", rnd=rnd, kind=kind)

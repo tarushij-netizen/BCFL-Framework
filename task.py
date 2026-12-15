@@ -250,6 +250,8 @@ class Task:
             rejected = list(getattr(self.server, 'rejected_last_round', []))
             if anon is not None:        # C2: the committee posts the round's verdicts; epoch end: updates, rewards
                 anon.end_round(i, self.server.anon_slots, self.server.last_checks_accepted)
+                if self.global_args.get('c2_dump'):
+                    anon.dump_view(i, self.server.anon_slots, self.server.mpc, self.global_args['c2_dump'], self.server)
             if whitewash:
                 # an attacker that has been shut out drops its identity and comes back as a new one
                 for m in sorted(malicious):

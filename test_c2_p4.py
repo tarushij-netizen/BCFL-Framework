@@ -56,6 +56,8 @@ def check(name, cond, detail=""):
 N, COLL, W, THR, GROUP = 8, [0, 1, 2], 3, 0.5, 3
 ROUNDS = 10
 DUMP = "results/c2p4/dump"
+VIEW = "results/c2p4/view"
+shutil.rmtree(VIEW, ignore_errors=True)
 BAD_MEMBER, BAD_ROUND = 2, 9
 shutil.rmtree(DUMP, ignore_errors=True)
 anon = ProcessAnonSystem(N, malicious=COLL, out_prefix="results/c2p4/test", probation=0)
@@ -104,6 +106,7 @@ for r in range(ROUNDS):
     ag.aggregate(models_for(r))
     acc = list(ag.last_checks_accepted) if ag.last_checks_accepted is not None else None
     anon.end_round(r, slots, acc)
+    anon.dump_view(r, slots, ag.mpc, VIEW, ag)
     anon.view.sync()
     vt = anon.view.vtrees[r]
     log.append(dict(rnd=r, order=list(slots.order), coll=list(ag.last_collusion_rejected),
@@ -221,6 +224,21 @@ got = [int(round(anon.rep_of(c) * Z.SCALE)) for c in range(N)]
 check(f"the epoch update counts round {BAD_ROUND} as absent for everyone: each client's new reputation "
       "is its chain verdicts of the other rounds applied to its old one", got == want, f"{got}")
 print(f"  MPC time per round: mean {ag.mpc.total_seconds / max(ag.mpc.rounds, 1):.1f}s")
+# =========================================================================== G
+print("\nG. linkage attacks on this run (c2_linkage.py)")
+import c2_linkage                                                   # noqa: E402
+views = c2_linkage.load_run(VIEW, DUMP)
+L = c2_linkage.analyse(views)
+print("  " + ", ".join(f"{k} {v:.3f}" if isinstance(v, float) else f"{k} {v}" for k, v in L.items()))
+check("every round's view was written, with the MPC outputs and both colluding members' shares",
+      len(views) == ROUNDS and all(v["mpc"] and all(x is not None for x in v["members"].values())
+                                   for r_, v in views.items() if r_ != BAD_ROUND or True))
+check("the truth in the views matches the slots (client, account)",
+      all(views[x["rnd"]]["truth"]["client"] == x["order"] for x in log))
+L["sketch_gap"] = L["plain_sketch"] - L["chain_mpc"]
+check("plaintext sketches would link far more uploads than the chain + MPC view", L["sketch_gap"] > 0.2,
+      f"sketches {L['plain_sketch']:.3f} vs chain+MPC {L['chain_mpc']:.3f}")
+
 summ = anon.finish()                        # results CSVs, then stops the agents and the MPC
 check("summary reports per-circuit proof times (as each client measured them) and the C2 wall time per round",
       all(isinstance(summ.get(f"proof_s_mean_{c}"), float) and summ[f"proof_s_mean_{c}"] > 0

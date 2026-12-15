@@ -1048,6 +1048,7 @@ class sketchSecAggAggregator(_PoolMixin, ServerAggregator):
                 return self._abort_round(rnd, [a for _, a in alarms], t0, f"committee refused to reveal ({e})")
             raise
         h, s = sf.sketch_params_from_seed(seed, d, self.k)
+        self.last_sketch_seed, self.last_d = seed, d    # public (the beacon's output); evaluation dumps
         sketches, q_ints = [], []
         for i in range(n):                              # client side: report a sketch (+ class input)
             if i not in uploads:
