@@ -271,11 +271,18 @@ in the MPC before screening, or that never reached the MPC, gets the void root.
 | `test_c2_p1.py` | circuits | 53/53 |
 | `test_c2_p2.py` | ledger | 54/54 |
 | `test_c2_p3.py` | hardened round on slots, in-process, plaintext screening | 18/18 |
-| `test_c2_p4.py` | 13 processes, MPC tag linking from shares, members' own verdicts, a cheating client and a cheating member | 22/22 |
+| `test_c2_p4.py` | 13 processes, MPC tag linking from shares, members' own verdicts, a cheating client and a cheating member, cost report | 23/23 |
 
 `test_c2_p4.py` (8 clients, 3 colluders, 10 rounds, one whitewash): the MPC's collusion flags equal
 the plaintext rule on the true identities in every round; client 7's wrong tag (round 3) is caught;
 member 2's changed share (round 9) voids the round, and the epoch update counts it as absent for
 everyone. Mean MPC time 6 s per round (n = 8, k = 16, 2 cores). It replaces `test_c2_p3c.py`.
+
+**Cost report.** The `_summary.csv` of an `--onchain` run has `proof_seconds` (sum of every
+client's own proving time), `proof_s_mean_<circuit>` (mean time of one proof, as the client
+measured it) and `c2_wall_s_per_round` (wall time C2 adds to a round: the clients' upload proofs
+in parallel, the submissions, the verdict posts, and at epoch ends the updates and claims). The
+clients prove in parallel; on one machine they share its cores, so a proof there is slower than on
+a client's own device. Proving time per circuit on its own is measured by `test_c2_p1.py`.
 
 C1 `test_phase1-5.py` all still pass: 28, 17, 28, 18 and 17 checks.

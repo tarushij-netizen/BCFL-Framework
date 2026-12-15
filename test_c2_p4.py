@@ -221,6 +221,10 @@ got = [int(round(anon.rep_of(c) * Z.SCALE)) for c in range(N)]
 check(f"the epoch update counts round {BAD_ROUND} as absent for everyone: each client's new reputation "
       "is its chain verdicts of the other rounds applied to its old one", got == want, f"{got}")
 print(f"  MPC time per round: mean {ag.mpc.total_seconds / max(ag.mpc.rounds, 1):.1f}s")
-anon.shutdown()
+summ = anon.finish()                        # results CSVs, then stops the agents and the MPC
+check("summary reports per-circuit proof times (as each client measured them) and the C2 wall time per round",
+      all(isinstance(summ.get(f"proof_s_mean_{c}"), float) and summ[f"proof_s_mean_{c}"] > 0
+          for c in ("join", "upload", "update")) and summ["c2_wall_s_per_round"] > 0,
+      ", ".join(f"{k} {v}" for k, v in summ.items() if k.startswith(("proof", "c2_"))))
 print(f"\n{passed}/{total} passed")
 sys.exit(0 if passed == total else 1)

@@ -64,6 +64,8 @@ class ProcessAnonSystem(AnonSystem):
         self.tier_w = tier_weights(self.params)
         self.gas, self.rejoins, self.paid_to, self.claims = {}, {}, {}, {}
         self.proof_seconds = 0.0
+        self.proof_ms = {}                               # circuit -> each proof's time, as its client measured it
+        self.c2_wall = []                                # per round: wall time of begin_round + end_round
         self._mpc_rounds = set()
         self.mpc = None
 
@@ -116,8 +118,13 @@ class ProcessAnonSystem(AnonSystem):
     def _relay(self, payload, label):
         tx = send(getattr(self.ledger, payload["fn"]), *payload["args"], sender=self.relayer)
         self._gas(label, tx)
-        self.proof_seconds += payload.get("ms", 0) / 1000
+        self._proof(label, payload.get("ms", 0))
         return tx
+
+    def _proof(self, label, ms):
+        circuit = "update" if label in ("update", "exit") else label
+        self.proof_seconds += ms / 1000
+        self.proof_ms.setdefault(circuit, []).append(ms)
 
     def _enrol(self, p):
         self.gas.setdefault("register", []).append(p.call("register")["gas"])
@@ -159,6 +166,12 @@ class ProcessAnonSystem(AnonSystem):
 
     # ------------------------------------------------------------------ rounds
     def begin_round(self, rnd):
+        t0 = time.perf_counter()
+        slots = self._begin_round(rnd)
+        self.c2_wall.append(time.perf_counter() - t0)
+        return slots
+
+    def _begin_round(self, rnd):
         if rnd % Z.E == 0:
             self._gas("fund", send(self.ledger.fund, rnd // Z.E, sender=self.server, value=self.fund_per_epoch))
         replies = c2net.call_all(self.client_peers, "round_entry", rnd=rnd)
@@ -166,7 +179,7 @@ class ProcessAnonSystem(AnonSystem):
         for c, r in enumerate(replies):
             if r is None:
                 continue
-            self.proof_seconds += r["ms"] / 1000
+            self._proof("upload", r["ms"])
             rows.append((r["entry"][4], c, r))
         g = submit_uploads(self.ledger, self.server, rnd, [r["entry"] for _, _, r in rows])
         self.gas.setdefault("submitUploads (per upload)", []).append(g // max(1, len(rows)))
@@ -189,6 +202,12 @@ class ProcessAnonSystem(AnonSystem):
     def end_round(self, rnd, slots, accepted_slots):
         """The members post the verdict root themselves (from their own MPC outputs); a round
         without an MPC run (stopped before it) is void."""
+        t0 = time.perf_counter()
+        self._end_round(rnd)
+        if self.c2_wall:
+            self.c2_wall[-1] += time.perf_counter() - t0
+
+    def _end_round(self, rnd):
         if not self.ledger.roundClosed(rnd):
             self._gas("closeRound", close_round(self.ledger, self.server, rnd))
         ran = rnd in self._mpc_rounds and (self.mpc is None or rnd not in self.mpc.closed_early)
@@ -233,6 +252,15 @@ class ProcessAnonSystem(AnonSystem):
         return self.members[m - 1].call("corrupt", rnd=rnd)
 
     def finish(self, extra=None):
+        """proof_seconds is the sum of every client's own proving time. The clients prove in
+        parallel, each on its own device in a deployment; on one machine they share its cores, so
+        each proof here is slower than alone. Per-circuit means and the C2 wall time per round
+        (what the clients' proving and the chain steps add to a round) are reported as well."""
+        extra = dict(extra or {})
+        for c in ("join", "upload", "update", "claim"):
+            ms = self.proof_ms.get(c, [])
+            extra[f"proof_s_mean_{c}"] = round(sum(ms) / len(ms) / 1000, 2) if ms else ""
+        extra["c2_wall_s_per_round"] = round(sum(self.c2_wall) / len(self.c2_wall), 1) if self.c2_wall else ""
         out = super().finish(extra)
         self.shutdown()
         return out
