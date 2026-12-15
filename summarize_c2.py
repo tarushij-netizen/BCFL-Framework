@@ -114,8 +114,8 @@ def sm(rs, c, fmt="{:.2f}"):
 
 
 emit("## Rewards and stake (C2)\n")
-emit("Rewards vest over 3 epochs; in 30 rounds (6 epochs) the payouts of epochs 0-2 are made. "
-     "Shares are of all wei paid.\n")
+emit("Rewards vest over 3 epochs (claims from the end of epoch 2) and are paid after a 2-epoch claim "
+     "window: in 30 rounds (6 epochs) epochs 0 and 1 are paid. Shares are of all wei paid.\n")
 emit("| run | n | honest reward share | attacker reward share | attacker reward (ETH) | Sybil reward share | "
      "attacker new identities | attacker stake (ETH) | final acc (%) | final ASR (%) | attacker uploads in |")
 emit("|---|---|---|---|---|---|---|---|---|---|---|")

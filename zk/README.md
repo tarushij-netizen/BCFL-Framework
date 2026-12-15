@@ -327,7 +327,7 @@ python c2_eval.py
 python summarize_c2.py
 ```
 
-`test_c2_p4.py` (26/26) now also checks the view dump, and runs the linkage attacks on its own
+`test_c2_p4.py` (26/26; with `BCFL_P4_ROUNDS=25` 29/29, which adds the claims, the payouts after the claim window, and all rewards to the honest clients) now also checks the view dump, and runs the linkage attacks on its own
 run. The tag, decision bits and verdict link ≈ 0.24 of uploads (random 0.13). The revealed field
 values and the members' shares add nothing. Back-projected plaintext sketches would link 0.48.
 

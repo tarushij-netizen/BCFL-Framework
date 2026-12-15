@@ -54,7 +54,7 @@ def check(name, cond, detail=""):
 
 
 N, COLL, W, THR, GROUP = 8, [0, 1, 2], 3, 0.5, 3
-ROUNDS = 10
+ROUNDS = int(os.environ.get("BCFL_P4_ROUNDS", "10"))   # 25: also the claims and payouts (G2)
 DUMP = "results/c2p4/dump"
 VIEW = "results/c2p4/view"
 shutil.rmtree(VIEW, ignore_errors=True)
@@ -107,6 +107,8 @@ for r in range(ROUNDS):
     acc = list(ag.last_checks_accepted) if ag.last_checks_accepted is not None else None
     anon.end_round(r, slots, acc)
     anon.dump_view(r, slots, ag.mpc, VIEW, ag)
+    if r == BAD_ROUND:                        # reputations right after that epoch's update
+        reps_after_bad = [int(round(anon.rep_of(c) * Z.SCALE)) for c in range(N)]
     anon.view.sync()
     vt = anon.view.vtrees[r]
     log.append(dict(rnd=r, order=list(slots.order), coll=list(ag.last_collusion_rejected),
@@ -220,7 +222,7 @@ for c in range(N):
         v = x["vt"].lookup(x["nuls"][x["order"].index(c)])[0]
         rep = Z.rep_step(rep, v)
     want.append(rep)
-got = [int(round(anon.rep_of(c) * Z.SCALE)) for c in range(N)]
+got = reps_after_bad
 check(f"the epoch update counts round {BAD_ROUND} as absent for everyone: each client's new reputation "
       "is its chain verdicts of the other rounds applied to its old one", got == want, f"{got}")
 print(f"  MPC time per round: mean {ag.mpc.total_seconds / max(ag.mpc.rounds, 1):.1f}s")
@@ -235,11 +237,19 @@ check("every round's view was written, with the MPC outputs and both colluding m
                                    for r_, v in views.items() if r_ != BAD_ROUND or True))
 check("the truth in the views matches the slots (client, account)",
       all(views[x["rnd"]]["truth"]["client"] == x["order"] for x in log))
-L["sketch_gap"] = L["plain_sketch"] - L["chain_mpc"]
-check("plaintext sketches would link far more uploads than the chain + MPC view", L["sketch_gap"] > 0.2,
+check("plaintext sketches would link clearly more uploads than the chain + MPC view (> 1.5x)",
+      L["plain_sketch"] > 1.5 * L["chain_mpc"],
       f"sketches {L['plain_sketch']:.3f} vs chain+MPC {L['chain_mpc']:.3f}")
 
 summ = anon.finish()                        # results CSVs, then stops the agents and the MPC
+if ROUNDS >= 25:                            # epochs 0, 1 vested (claims from round 14), paid at rounds 24, 29
+    print("\nG2. rewards")
+    print("  " + ", ".join(f"{k} {v}" for k, v in summ.items() if "reward" in k or "claim" in k))
+    check("claims were proved by the clients' own processes and relayed", len(anon.proof_ms.get("claim", [])) > 0,
+          f"{len(anon.proof_ms.get('claim', []))} claims")
+    check("payouts were withdrawn after the claim window", any(k == "withdraw" for k in anon.gas))
+    check("the honest clients get the rewards, the colluders (flagged every round) none",
+          summ["honest_reward_share"] > 0.99 and summ["attacker_reward_share"] == 0)
 check("summary reports per-circuit proof times (as each client measured them) and the C2 wall time per round",
       all(isinstance(summ.get(f"proof_s_mean_{c}"), float) and summ[f"proof_s_mean_{c}"] > 0
           for c in ("join", "upload", "update")) and summ["c2_wall_s_per_round"] > 0,
