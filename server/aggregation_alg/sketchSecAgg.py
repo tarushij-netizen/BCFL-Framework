@@ -434,6 +434,9 @@ class sketchSecAggAggregator(_PoolMixin, ServerAggregator):
         if self.mpc.link:
             lk = self._link_check(outs, present)
             valid = [(present[i] if valid is None else valid[i]) and lk[i] for i in range(n)]
+            lie = getattr(self, "c2_lie_valid", {}).get(self.round)
+            if lie is not None:                          # test: the coordinator drops a valid slot
+                valid[lie] = False
             self._zk_invalid |= {i for i in range(n) if present[i] and not lk[i]}
             absent = set(absent) | self._zk_invalid
         judged, active = self._collusion_public(n, absent) if self.collusion_check else ([False] * n, False)
@@ -518,13 +521,18 @@ class sketchSecAggAggregator(_PoolMixin, ServerAggregator):
         from secure.signing import Identity
         members = list(self.beacon.members)
         clients = {} if self.anon is not None else {i: Identity() for i in range(n)}
-        self._ids = {"client": clients, "member": {m: Identity() for m in members}, "server": Identity()}
-        reg = Registry({i: k.pk for i, k in self._ids["client"].items()},
-                       {m: k.pk for m, k in self._ids["member"].items()}, self._ids["server"].pk)
+        remote = self.anon is not None and hasattr(self.anon, "member_keys")
+        # C2 Phase 4: each member holds its own signing key in its own process
+        self._ids = {"client": clients, "member": {} if remote else {m: Identity() for m in members},
+                     "server": Identity()}
+        member_pks = self.anon.member_keys() if remote else {m: k.pk for m, k in self._ids["member"].items()}
+        reg = Registry({i: k.pk for i, k in self._ids["client"].items()}, member_pks, self._ids["server"].pk)
         self.relay = RelayBoard(self.board, reg, verify=self.server_checks)
         self.beacon.board = self.relay
         self.beacon.ids = self._ids["member"]
         if self.anon is not None:
+            if hasattr(self.anon, "pin_keys"):          # C2 Phase 4: members check the board themselves
+                self.anon.pin_keys(member_pks, self._ids["server"].pk)
             self._anon_round_keys()
 
     def _anon_round_keys(self):
@@ -541,6 +549,19 @@ class sketchSecAggAggregator(_PoolMixin, ServerAggregator):
     def _member_post(self, kind, rnd, m, key, value):
         sig = self._ids["member"][m].sign_post(kind, rnd, m, key, value)
         self.relay.post(kind, rnd, m, key, value, sig)
+
+    def _attest(self, what, rnd, m, dig):
+        """Member m attests what it received from the MPC. In-process: the digest of its observer's
+        output, signed with its key here. C2 Phase 4: the member computes the digest from its own
+        observer output and signs it in its own process (the coordinator's digest is not used)."""
+        kind = "total_attest" if what == "total" else "verdict_attest"
+        if self.anon is not None and hasattr(self.anon, "attest"):
+            post = self.anon.attest(m, rnd, what)
+            if post is not None:
+                k_, r_, a_, key, value, sig = post
+                self.relay.post(k_, rnd, a_, key, value, sig)
+            return
+        self._member_post(kind, rnd, m, (what, m), dig)
 
     def _victim(self, n, among=None):
         honest = [i for i in range(n) if i not in set(getattr(self, "malicious", []))]
@@ -741,7 +762,7 @@ class sketchSecAggAggregator(_PoolMixin, ServerAggregator):
         post = posts[0]
         if post.get("updated") and post.get("total") is not None:      # public sum check (MPC)
             dig = hashlib.sha256(b"bcfl-total|" + canon(post["total"])).digest()
-            att = {m for a, (k, m), v in view.entries("verdict_attest", rnd) if k == "total" and a == m and v == dig}
+            att = {m for a, (k, m), v in view.entries("total_attest", rnd) if k == "total" and a == m and v == dig}
             h, s = self._round_hs
             if len(att) < self.beacon.t or not sf.sum_check_total(np.array(post["sum"], dtype=np.int64), post["total"],
                                                                    h, s, self.k):
@@ -894,7 +915,7 @@ class sketchSecAggAggregator(_PoolMixin, ServerAggregator):
             for o, m in enumerate(self.beacon.members):
                 seen = self.mpc.last_observed_zk[o]["link"]
                 dig = hashlib.sha256(b"bcfl-link|" + canon([int(x) for x in seen])).digest()
-                self._member_post("verdict_attest", self.round, m, ("link", m), dig)
+                self._attest("link", self.round, m, dig)
         return ok
 
     def _zk_mpc_hook(self, zr, outs, present, sketches, rnd):
@@ -910,7 +931,7 @@ class sketchSecAggAggregator(_PoolMixin, ServerAggregator):
                 seen = self.mpc.last_observed_zk[o]
                 dig = hashlib.sha256(b"bcfl-zkout|" + canon([seen["coef"], seen["V1"], seen["V2"],
                                                             [bool(b) for b in seen["in_range"]]])).digest()
-                self._member_post("verdict_attest", rnd, m, ("zk", m), dig)
+                self._attest("zk", rnd, m, dig)
         valid = [False] * n
         self._zk_verified = {}
         for i in present:
@@ -1116,7 +1137,7 @@ class sketchSecAggAggregator(_PoolMixin, ServerAggregator):
                 for o, m in enumerate(self.beacon.members):
                     seen = [int(x) for x in self.mpc.last_observed[o]]
                     dig = hashlib.sha256(b"bcfl-verdicts|" + canon(seen)).digest()
-                    self._member_post("verdict_attest", rnd, m, ("verdicts", m), dig)
+                    self._attest("verdicts", rnd, m, dig)
             if self.server_attack == "fake_accept":     # accept a client the screening rejected
                 rej = [i for i in qualified if i not in accepted]
                 if rej:
@@ -1137,6 +1158,10 @@ class sketchSecAggAggregator(_PoolMixin, ServerAggregator):
                         self.relay.show_version(("client", j), "round_accepted", rnd, 1 if j in group_b else 0)
                     anchor_view = ("client", honest[0])
             self.relay.anchor_phase(rnd, "outcome", as_seen_by=anchor_view)
+            if self.anon is not None:                   # C2: what each member checks the MPC's inputs against
+                self.anon_public = {"rnd": rnd, "board": self.relay.base, "rows": rows, "d": d,
+                                    "secagg_t": frnd.t if self.secagg_vss else None,
+                                    "beacon_n": len(self.beacon.members), "beacon_t": self.beacon.t}
 
         mean = None
         if accepted:
@@ -1189,7 +1214,7 @@ class sketchSecAggAggregator(_PoolMixin, ServerAggregator):
                         for o, m in enumerate(self.beacon.members):
                             seen = [int(x) for x in self.mpc.last_observed_total[o]]
                             dig = hashlib.sha256(b"bcfl-total|" + canon(seen)).digest()
-                            self._member_post("verdict_attest", rnd, m, ("total", m), dig)
+                            self._attest("total", rnd, m, dig)
                     self.last_sum_check = sf.sum_check_total(sum_int, total, h, s, self.k)
                     self.last_mpc_seconds = self.mpc.last_seconds
                 else:

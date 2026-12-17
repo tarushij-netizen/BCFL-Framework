@@ -55,6 +55,25 @@ def _load_client_lib(root):
     return sys.modules["mpspdz_client"]
 
 
+def parse_begin(out, n, k, c, zk, link, parties, p):
+    """The MPC's first outputs (as every observer receives them): with zk {"coef": K+C ints,
+    "V1": [n], "V2": [n], "in_range": [n]} (mod p); with link also the tag hashes "link" [n] and
+    every party's share commitments "cm" [parties][n]. Used by the coordinator and (C2) by each
+    committee member on its own observer output."""
+    nzk = (k + c + 3 * n) if zk else 0
+    res = {}
+    if zk:
+        coef = [int(v) % p for v in out[:k + c]]
+        rest = out[k + c:nzk]
+        res = {"coef": coef, "V1": [int(rest[3 * i]) % p for i in range(n)],
+               "V2": [int(rest[3 * i + 1]) % p for i in range(n)],
+               "in_range": [int(rest[3 * i + 2]) % p == 1 for i in range(n)]}
+    if link:
+        res["link"] = [int(v) % p for v in out[nzk:nzk + n]]
+        res["cm"] = [[int(v) % p for v in out[nzk + n * (1 + q):nzk + n * (2 + q)]] for q in range(parties)]
+    return res
+
+
 class MPCScreening:
     def __init__(self, n, k, c, window, sim, mag, class_mad, coll_thr, group,
                  parties=5, root=None, port=None, party_port=None, binary="malicious-shamir-party.x",
@@ -272,18 +291,7 @@ class MPCScreening:
         p = self.prime
 
         def parse(out):
-            res = {}
-            if self.zk:
-                coef = [int(v) % p for v in out[:self.k + self.c]]
-                rest = out[self.k + self.c:nzk]
-                res = {"coef": coef, "V1": [int(rest[3 * i]) % p for i in range(n)],
-                       "V2": [int(rest[3 * i + 1]) % p for i in range(n)],
-                       "in_range": [int(rest[3 * i + 2]) % p == 1 for i in range(n)]}
-            if self.link:
-                res["link"] = [int(v) % p for v in out[nzk:nzk + n]]
-                res["cm"] = [[int(v) % p for v in out[nzk + n * (1 + q):nzk + n * (2 + q)]]
-                             for q in range(self.parties)]
-            return res
+            return parse_begin(out, n, self.k, self.c, self.zk, self.link, self.parties, p)
         self.last_begin_count = cnt
         res = parse(self.coord.receive_outputs(cnt))
         if self.external:

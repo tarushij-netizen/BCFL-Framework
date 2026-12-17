@@ -190,7 +190,6 @@ class Task:
                                  "verdicts from their own MPC outputs")
             from chainfl.anonprocs import ProcessAnonSystem as AnonSystem
             from chainfl.chainboard import ChainBoard
-            from chainfl.beacon import BeaconCommittee
             prefix = (results_path[:-4] if results_path and results_path.endswith('.csv') else 'results/run') + '_onchain'
             anon = AnonSystem(len(self.client_pool), malicious=malicious,
                               epoch_len=self.global_args.get('epoch_len', 5), out_prefix=prefix,
@@ -200,8 +199,8 @@ class Task:
             self.server.anon = anon
             self.server.reputation = None
             self.server.board = ChainBoard(anon)
-            self.server.beacon = BeaconCommittee(self.server.board, n=len(anon.committee),
-                                                 t=anon.ledger.threshold())
+            # C2 Phase 4: every beacon dealer is its own member process
+            self.server.beacon = anon.beacon(self.server.board)
         n_rejoins = 0
         att_rounds = 0          # rounds in which the attackers attacked
         att_included = 0        # attacker uploads that went into the model while attacking
@@ -249,7 +248,8 @@ class Task:
             res = self._evaluate_global(global_model)
             rejected = list(getattr(self.server, 'rejected_last_round', []))
             if anon is not None:        # C2: the committee posts the round's verdicts; epoch end: updates, rewards
-                anon.end_round(i, self.server.anon_slots, self.server.last_checks_accepted)
+                anon.end_round(i, self.server.anon_slots, self.server.last_checks_accepted,
+                               getattr(self.server, 'anon_public', None))
                 if self.global_args.get('c2_dump'):
                     anon.dump_view(i, self.server.anon_slots, self.server.mpc, self.global_args['c2_dump'], self.server)
             if whitewash:

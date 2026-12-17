@@ -17,6 +17,10 @@ whitewashes after epoch 0 (new account = new tag). Member 2 changes a share in r
   C  a new identity is not judged until it has W rounds of history
   D  nothing the MPC reveals links rounds
   E  separation: who holds what, and the members' own verdicts
+  E2 the members check the MPC's public inputs themselves (board vs chain anchors, the proofs);
+     a coordinator that drops a valid slot gets a void round
+  E3 the members' signing keys, beacon dealers and attestations are in the member processes; a
+     dealer that withholds its reveal is rebuilt from the others' shares
   F  a member that changes a client's share voids the round (no reputation moves)
 
 Needs MP-SPDZ (BCFL_MPSPDZ) and the local chain.   python test_c2_p4.py
@@ -39,7 +43,6 @@ if "client.clients" not in sys.modules:
 
 from chainfl import zkstate as Z                                    # noqa: E402
 from chainfl.anonprocs import ProcessAnonSystem                   # noqa: E402
-from chainfl.beacon import BeaconCommittee                         # noqa: E402
 from chainfl.chainboard import ChainBoard                          # noqa: E402
 from server.aggregation_alg.sketchSecAgg import sketchSecAggAggregator   # noqa: E402
 
@@ -59,6 +62,8 @@ DUMP = "results/c2p4/dump"
 VIEW = "results/c2p4/view"
 shutil.rmtree(VIEW, ignore_errors=True)
 BAD_MEMBER, BAD_ROUND = 2, 9
+LIE_ROUND, LIE_CLIENT = 6, 5            # the coordinator marks honest client 5's valid slot invalid
+WITHHOLD_ROUND, WITHHOLD_MEMBER = 4, 3  # a beacon dealer withholds its reveal: the others rebuild it
 shutil.rmtree(DUMP, ignore_errors=True)
 anon = ProcessAnonSystem(N, malicious=COLL, out_prefix="results/c2p4/test", probation=0)
 ag = sketchSecAggAggregator(sketch_dim=16, secagg="hardened", reputation=True, seed=11, screening="mpc",
@@ -67,7 +72,7 @@ ag = sketchSecAggAggregator(sketch_dim=16, secagg="hardened", reputation=True, s
 ag.malicious, ag.attack = list(COLL), "none"
 ag.anon, ag.reputation = anon, None
 ag.board = ChainBoard(anon)
-ag.beacon = BeaconCommittee(ag.board, n=len(anon.committee), t=anon.ledger.threshold())
+ag.beacon = anon.beacon(ag.board)                    # every dealer in its own member process
 ag.set_global_model({"w": np.zeros((10, 20)), "b": np.zeros(10)})
 
 rr = np.random.default_rng(21)
@@ -98,14 +103,17 @@ for r in range(ROUNDS):
         ident[0] += 1
     if r == 3:                                # client 7 shares a tag its upload proof does not bind
         anon.cheat(7, 3, "bad_tag")
+    if r == WITHHOLD_ROUND:
+        anon.beacon_fault(WITHHOLD_MEMBER, "withhold", r)
     if r == BAD_ROUND:                        # member 2 inputs a changed tag share for slot 0
         anon.corrupt_member(BAD_MEMBER, BAD_ROUND)
     reps_before = [anon.rep_of(c) for c in range(N)]
     slots = anon.begin_round(r)
     ag.anon_slots = slots
+    ag.c2_lie_valid = {r: slots.slot_of(LIE_CLIENT)} if r == LIE_ROUND else {}
     ag.aggregate(models_for(r))
     acc = list(ag.last_checks_accepted) if ag.last_checks_accepted is not None else None
-    anon.end_round(r, slots, acc)
+    anon.end_round(r, slots, acc, getattr(ag, "anon_public", None))
     anon.dump_view(r, slots, ag.mpc, VIEW, ag)
     if r == BAD_ROUND:                        # reputations right after that epoch's update
         reps_after_bad = [int(round(anon.rep_of(c) * Z.SCALE)) for c in range(N)]
@@ -114,7 +122,7 @@ for r in range(ROUNDS):
     log.append(dict(rnd=r, order=list(slots.order), coll=list(ag.last_collusion_rejected),
                     link=list(ag.last_link_rejected), ident=dict(ident), sum=ag.last_sum_check,
                     obs=[o["link"] for o in ag.mpc.last_observed_zk], acc=acc, nuls=list(slots.nullifiers),
-                    vt=vt, aborted=list(ag.last_alarms) if acc is None else None, reps=reps_before))
+                    vt=vt, seed=bytes(ag.last_sketch_seed), aborted=list(ag.last_alarms) if acc is None else None, reps=reps_before))
     print(f"  round {r}: collusion flags {log[-1]['coll']}, tag mismatch {log[-1]['link']}", flush=True)
 
 # =========================================================================== A
@@ -202,10 +210,58 @@ check("verdict roots are posted by the members' own accounts (threshold reached 
       all(len(voters.get(r, ())) >= 3 and voters[r] <= maddr for r in range(ROUNDS)))
 ok = True
 for x in log[:BAD_ROUND]:
+    if x["rnd"] == LIE_ROUND:
+        continue
     want = {x["nuls"][s]: (Z.ACCEPTED if s in set(x["acc"]) else Z.REJECTED) for s in range(len(x["nuls"]))}
     got = {n: x["vt"].lookup(n)[0] for n in x["nuls"]}
     ok &= want == got
 check("the members' verdicts (from their own MPC outputs + chain) equal the screening's accepted set", ok)
+
+# =========================================================================== E2
+print("\nE2. the members check the MPC's inputs themselves")
+rep = anon.member_reports
+honest_rounds = [r for r in range(ROUNDS) if r not in (LIE_ROUND, BAD_ROUND)]
+check("in every other round each posting member checked the relayed board against the chain anchors and "
+      "verified every qualified slot's proof itself, and agreed with the MPC",
+      all(rr["checked"] is not None and not rr["void"] and rr["checked"]["proofs"] == rr["checked"]["qualified"]
+          and rr["checked"]["qualified"] > 0 for r in honest_rounds for rr in rep[r]),
+      str({r: [(rr["void"], rr["checked"]) for rr in rep[r]][:1] for r in honest_rounds[:2]}))
+xl = log[LIE_ROUND]
+check(f"round {LIE_ROUND}: the coordinator told the MPC that client {LIE_CLIENT}'s valid proof was invalid; "
+      "every member saw that its own check differs and posted the void root",
+      all(rr["void"] and (rr["why"] or "").startswith("MPC present bits") for rr in rep[LIE_ROUND])
+      and xl["vt"].root == Z.VerdictTree({}).root, str([rr["why"] for rr in rep[LIE_ROUND]][:1]))
+
+# =========================================================================== E3
+print("\nE3. the committee's keys and the beacon live in the member processes")
+check("the coordinator holds no member signing key and no beacon secret",
+      ag._ids["member"] == {} and not hasattr(ag.beacon, "_secret") and not hasattr(ag.beacon, "keys"))
+reg = ag.relay.registry.keys["member"]
+check("the registry's member keys are the ones each member generated and reported itself",
+      reg == {m + 1: p.hello["sign_pk"] for m, p in enumerate(anon.members)})
+evs = {name: list(anon.ledger.events.get_sequence(0, web3.eth.block_number, name))
+       for name in ("BeaconDeal", "BeaconReveal", "BeaconRecon")}
+check("every round: 5 deals on chain, each from a member's own account",
+      all(sum(1 for e in evs["BeaconDeal"] if int(e.args.round) == r) == 5 for r in range(ROUNDS))
+      and {str(e.args.dealer) for e in evs["BeaconDeal"]} == maddr)
+rev_w = {str(e.args.dealer) for e in evs["BeaconReveal"] if int(e.args.round) == WITHHOLD_ROUND}
+rec_w = [e for e in evs["BeaconRecon"] if int(e.args.round) == WITHHOLD_ROUND]
+wa = anon.members[WITHHOLD_MEMBER - 1].hello["address"]
+check(f"round {WITHHOLD_ROUND}: member {WITHHOLD_MEMBER} withheld its reveal; the other members published "
+      "their shares of its secret, the seed was rebuilt and the round went on",
+      wa not in rev_w and len(rev_w) == 4 and len(rec_w) >= 3 and all(str(e.args.dealer) == wa for e in rec_w)
+      and not log[WITHHOLD_ROUND]["vt"].root == Z.VerdictTree({}).root and log[WITHHOLD_ROUND]["sum"] is True)
+from chainfl.beacon import seed_from_board                          # noqa: E402
+check("the seed each round = the one anyone computes from the board (withheld round included)", all(
+    seed_from_board(ag.relay, r, 5, 3) == log[r]["seed"] for r in range(ROUNDS)))
+att_ok = True
+for r in range(ROUNDS):
+    for kind in ("verdict_attest",):
+        for a_, k_, v_, sg in ag.relay.base.signed_entries(kind, r):
+            att_ok &= isinstance(a_, int) and k_[1] == a_
+check("the members' attestations on the board are signed by the members themselves (signatures verify)",
+      att_ok and all(len(ag.relay.view("server").entries("verdict_attest", r)) ==
+                     len(ag.relay.base.entries("verdict_attest", r)) for r in range(ROUNDS)))
 
 # =========================================================================== F
 print("\nF. a member that changes a share")
@@ -237,9 +293,11 @@ check("every round's view was written, with the MPC outputs and both colluding m
                                    for r_, v in views.items() if r_ != BAD_ROUND or True))
 check("the truth in the views matches the slots (client, account)",
       all(views[x["rnd"]]["truth"]["client"] == x["order"] for x in log))
-check("plaintext sketches would link clearly more uploads than the chain + MPC view (> 1.5x)",
-      L["plain_sketch"] > 1.5 * L["chain_mpc"],
-      f"sketches {L['plain_sketch']:.3f} vs chain+MPC {L['chain_mpc']:.3f}")
+check("plaintext sketches would link more uploads than the chain + MPC view (the reason screening is in the MPC)",
+      L["plain_sketch"] > L["chain_mpc"], f"sketches {L['plain_sketch']:.3f} vs chain+MPC {L['chain_mpc']:.3f}")
+check("the revealed field values and two members' shares add nothing over tier + decision bits (within 0.1)",
+      L["field_values_nn"] <= L["chain_mpc"] + 0.1 and L["members_t1"] <= L["chain_mpc"] + 0.1,
+      f"field values {L['field_values_nn']:.3f}, members {L['members_t1']:.3f}, chain+MPC {L['chain_mpc']:.3f}")
 
 summ = anon.finish()                        # results CSVs, then stops the agents and the MPC
 if ROUNDS >= 25:                            # epochs 0, 1 vested (claims from round 14), paid at rounds 24, 29

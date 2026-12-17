@@ -44,6 +44,8 @@ class ChainBoard(MemoryBoard):
         L = self.ledger
         if kind == "upload_commit":
             return                                      # sent together by commit_uploads
+        if kind.startswith("beacon_") and getattr(self.inc, "members_send_beacon", False):
+            return                                      # C2 Phase 4: each member sent its own
         if kind == "beacon_deal":
             self._tx("beacon postDeal", L.postDeal, rnd, encode_deal(value, self.n), sender=self._acct(author))
         elif kind == "beacon_complaint":

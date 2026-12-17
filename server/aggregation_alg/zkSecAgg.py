@@ -321,3 +321,33 @@ class ZKRound:
 
 def _B():
     return rt.g_mul(1)
+
+
+def pair_liars(board, rnd, qualified, d):
+    """The verifying half of ZKRound.pair_check, from the board alone (C2: each committee member
+    runs it on its own verified view). For every qualified pair whose pair commitments differ, the
+    disputes on the board decide (a valid DLEQ reveal fixes the true commitment); a client whose
+    commitment is not that one is a liar, and both are when nobody revealed."""
+    com = {k: v for a, k, v in board.entries("zk_commit", rnd) if a == k}
+    deals = deals_on_board(board, rnd)
+    found = set()
+    qual = sorted(qualified)
+    for x, a_ in enumerate(qual):
+        for b_ in qual[x + 1:]:
+            ca, cb = com.get(a_), com.get(b_)
+            if ca is None or cb is None or ca["Cp"].get(b_) == cb["Cp"].get(a_):
+                continue
+            truth = None
+            for a2, (who, other), v in board.entries("zk_dispute", rnd):
+                if a2 != who or {who, other} != {a_, b_}:
+                    continue
+                if zk.verify_dleq(_B(), deals[who]["pk"], deals[other]["pk"], v["K"], v["dleq"],
+                                  b"bcfl-dispute|%d" % rnd):
+                    lo_pk, hi_pk = sorted([deals[a_]["pk"], deals[b_]["pk"]])
+                    k = hashlib.sha256(b"bcfl-pair|" + v["K"] + lo_pk + hi_pk).digest()
+                    truth = zk.vec_commit(sf.prg_field(k, d, b"pair"), pair_r(k), d, secret=False)
+                    break
+            for who, other in ((a_, b_), (b_, a_)):
+                if truth is None or com[who]["Cp"].get(other) != truth:
+                    found.add(who)
+    return sorted(found)

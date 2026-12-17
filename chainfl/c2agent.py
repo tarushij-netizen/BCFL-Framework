@@ -219,6 +219,12 @@ class MemberAgent(_Agent):
         self.rounds = {}                     # round -> what this member input and observed
         self.cur = None
         self.corrupt = set()                 # test hook: rounds in which this member changes a share
+        from secure.channel import KeyPair
+        from secure.signing import Identity
+        self.sign = Identity()               # this member's post-signing key (only here)
+        self.box = KeyPair()                 # its beacon box key (only here)
+        self.beacon_state = {}               # round -> (secret, shares): its own dealer state
+        self.beacon_faults = {}              # test hooks: {name: set(rounds)}
         self.listener = c2net.listen(share_port)
         threading.Thread(target=self._receive_shares, daemon=True).start()
 
@@ -234,7 +240,7 @@ class MemberAgent(_Agent):
                 self.inbox[(int(msg["rnd"]), int(msg["nullifier"]))] = msg
 
     def op_hello(self):
-        return {"address": self.acct.address}
+        return {"address": self.acct.address, "sign_pk": self.sign.pk, "box_pk": self.box.pk}
 
     def op_tx(self, fn, args):
         from chainfl.anonledger import send
@@ -251,12 +257,12 @@ class MemberAgent(_Agent):
                                       stderr=subprocess.STDOUT, text=True)
         return True
 
-    def op_connect_observer(self, root, port, parties, client_id, n, k, c, zk):
+    def op_connect_observer(self, root, port, parties, client_id, n, k, c, zk, prime):
         from mpc.screen_mpc import _cwd, _load_client_lib
         lib = _load_client_lib(root)
         with _cwd(root):
             self.obs = lib.Client(["localhost"] * parties, port, client_id)
-        self.mcfg = dict(n=n, k=k, c=c, zk=zk, parties=parties)
+        self.mcfg = dict(n=n, k=k, c=c, zk=zk, parties=parties, prime=int(prime))
         return True
 
     def op_feed(self, rnd):
@@ -267,6 +273,7 @@ class MemberAgent(_Agent):
         nuls = sorted(self.view.uploads.get(rnd, []))
         n = self.mcfg["n"]
         tags, rhos, salts, commits = [0] * n, [0] * n, [0] * n, [None] * n
+        sig_pks = {}
         deadline = time.time() + 30
         for s, nul in enumerate(nuls):
             while True:
@@ -281,12 +288,13 @@ class MemberAgent(_Agent):
             if bytes(self.view.upload_info[(rnd, nul)]["uploadHash"]) != kh:
                 continue                              # not what the client's proof bound: ignored
             tags[s], rhos[s], salts[s], commits[s] = int(msg["tag"]), int(msg["rho"]), int(msg["salt"]), msg["commits"]
+            sig_pks[s] = msg["sig_pk"]
         if rnd in self.corrupt and nuls:              # a malicious member changes slot 0's share
             tags[0] = (tags[0] + 1) % P
         self.party.stdin.write(" ".join(str(x) for x in tags + rhos + salts) + "\n")
         self.party.stdin.flush()
         self.cur = rnd
-        self.rounds[rnd] = {"nuls": nuls, "commits": commits, "shares": [tags, rhos, salts]}
+        self.rounds[rnd] = {"nuls": nuls, "commits": commits, "shares": [tags, rhos, salts], "sig_pks": sig_pks}
         return True
 
     def op_received(self, rnd):
@@ -301,38 +309,299 @@ class MemberAgent(_Agent):
             self.rounds[self.cur][stage] = out
         return out
 
-    def op_post_verdict(self, rnd, ran):
-        """The member's own verdicts: from what its observer client received from the MPC and from
-        the chain (link commitments), never from the coordinator."""
+    def op_pin_keys(self, members, server, boxes=None, addresses=None):
+        """The committee's and the server's public keys (a registry on chain in a deployment),
+        and the members' chain addresses. Pinned once: later calls may not change them, and this
+        member's own entries must be its own keys."""
+        keys = ({int(m): bytes(pk) for m, pk in members.items()}, bytes(server),
+                {int(m): bytes(pk) for m, pk in (boxes or {}).items()}, dict(addresses or {}))
+        if keys[0].get(self.index) != self.sign.pk or (keys[2] and keys[2].get(self.index) != self.box.pk):
+            return False
+        if getattr(self, "pinned", None) is None:
+            self.pinned = keys
+        return self.pinned == keys
+
+    # ------------------------------------------------------------ the member's board view
+    def _slot_keys(self, rnd):
+        """This round's slot signing keys: from the clients' own share messages, each checked
+        against the round-key hash its upload proof bound on chain."""
+        from chainfl.anonsystem import round_key_hash
+        self.view.sync()
+        out = {}
+        with self.lock:
+            msgs = {nul: m for (r, nul), m in self.inbox.items() if r == rnd}
+        if rnd in self.rounds and "sig_pks" in self.rounds[rnd]:
+            return dict(self.rounds[rnd]["sig_pks"])
+        for s, nul in enumerate(sorted(self.view.uploads.get(rnd, []))):
+            m = msgs.get(nul)
+            if m is not None and bytes(self.view.upload_info[(rnd, nul)]["uploadHash"]) == \
+                    round_key_hash(rnd, m["sig_pk"], m["box_pk"], m["commits"]):
+                out[s] = m["sig_pk"]
+        return out
+
+    def _board_view(self, rnd, log, clients=None):
+        """A replica of the round's board from the relayed signed posts; signatures checked with
+        the pinned keys (and the slot keys), anchors read from the chain."""
+        from chainfl.board import ANCHOR_PHASES, MemoryBoard
+        from chainfl.relay import RelayBoard, Registry
+        ledger = self.ledger
+
+        class Replica(MemoryBoard):
+            def anchored(self_, r, phase):
+                d = bytes(ledger.anchorOf(r, list(ANCHOR_PHASES).index(phase)))
+                return None if d == bytes(32) else d
+        rep = Replica()
+        rep.log = [(i, kd, rnd, a, key, v, sg) for i, (kd, a, key, v, sg) in enumerate(log)]
+        rep._closed = {rnd} if bool(ledger.roundClosed(rnd)) else set()
+        reg = Registry({}, self.pinned[0], self.pinned[1])
+        if clients:
+            reg.set_round_clients(rnd, clients)
+        return RelayBoard(rep, reg).view(("member", self.index))
+
+    # ------------------------------------------------------------ beacon dealer (this member's own)
+    def _bpost(self, kind, rnd, key, value):
+        return (kind, rnd, self.index, key, value, self.sign.sign_post(kind, rnd, self.index, key, value))
+
+    def _btx(self, fn, *args):
+        """The members send their beacon transactions at the same time; with the default gas
+        limit (= the block's) two of them cannot share a block and the second would wait for a
+        block that automine never makes. So each takes its estimate (+ margin)."""
+        from chainfl.anonledger import send
+        f = getattr(self.ledger, fn)
+        est = f.estimate_gas(*args, {"from": self.acct})
+        return int(send(f, *args, sender=self.acct, gas_limit=int(est * 1.2) + 20000).gas_used)
+
+    def _addr(self, m):
+        return self.pinned[3][m]
+
+    def _my_share(self, view, rnd, j):
+        from chainfl.beacon import _ctx, deals_on_board
+        from secure import ristretto as rt
+        from secure import vss
+        deal = deals_on_board(view, rnd).get(j)
+        if deal is None:
+            return None
+        try:
+            y = rt.scalar_from_bytes(self.box.decrypt(self.pinned[2][j], _ctx(rnd, j, self.index),
+                                                      deal["boxes"][self.index]))
+            if vss.verify(self.index, y, deal["commitments"]):
+                return y
+        except Exception:
+            pass
+        for author, (jj, mm), y in view.entries("beacon_open", rnd):
+            if author == jj == j and mm == self.index and vss.verify(self.index, y, deal["commitments"]):
+                return y
+        return None
+
+    def _refuses(self, view, rnd):
+        from chainfl.relay import EquivocationError
+        try:
+            view.check(rnd, "setup")
+            return None
+        except EquivocationError as e:
+            return str(e)
+
+    def op_beacon_fault(self, name, rnd):
+        self.beacon_faults.setdefault(name, set()).add(int(rnd))
+        return True
+
+    def op_beacon(self, rnd, step, log, n, t):
+        """One step of the round's beacon for this member as dealer and as receiver (see
+        chainfl/beacon.py for the protocol). Reads the relayed posts as its own verified view,
+        sends its own transactions, and returns its signed posts for the board."""
+        from chainfl.beacon import _ctx, deals_on_board, qualified_dealers, valid_reveals
+        from chainfl.chainboard import _b32, encode_deal
+        from secure import ristretto as rt
+        from secure import vss
+        rnd, me, members = int(rnd), self.index, list(range(1, n + 1))
+        posts, gas, alarm = [], {}, None
+        faults = {k for k, rs in self.beacon_faults.items() if rnd in rs}
+
+        def g(label, v):
+            gas.setdefault(label, []).append(v)
+        if step == "deal":
+            s_j = rt.random_scalar()
+            shares, commitments = vss.deal(s_j, t, members)
+            self.beacon_state[rnd] = (s_j, shares)
+            boxes = {}
+            for m in members:
+                y = shares[m]
+                if "bad_share" in faults and m != me:
+                    y = (y + 1) % rt.L
+                boxes[m] = self.box.encrypt(self.pinned[2][m], _ctx(rnd, me, m), rt.scalar_bytes(y))
+            value = {"commitments": commitments, "boxes": boxes}
+            posts.append(self._bpost("beacon_deal", rnd, me, value))
+            g("beacon postDeal", self._btx("postDeal", rnd, encode_deal(value, n)))
+        elif step == "complain":
+            view = self._board_view(rnd, log)
+            deals = deals_on_board(view, rnd)
+            for j in members:
+                if j != me and (j not in deals or self._my_share(view, rnd, j) is None):
+                    posts.append(self._bpost("beacon_complaint", rnd, (me, j), None))
+                    g("beacon postComplaint", self._btx("postComplaint", rnd, self._addr(j)))
+        elif step == "answer":
+            view = self._board_view(rnd, log)
+            st = self.beacon_state.get(rnd)
+            if st is not None and "ignore_complaints" not in faults:
+                for author, (m, jj), _ in view.entries("beacon_complaint", rnd):
+                    if jj == me and author == m:
+                        posts.append(self._bpost("beacon_open", rnd, (me, m), st[1][m]))
+                        g("beacon answerComplaint", self._btx("answerComplaint", rnd, self._addr(m), _b32(st[1][m])))
+        elif step == "reveal":
+            view = self._board_view(rnd, log, self._slot_keys(rnd))
+            alarm = self._refuses(view, rnd)
+            if alarm is None and me in qualified_dealers(view, rnd, n, t) and "withhold" not in faults:
+                s_j = self.beacon_state[rnd][0]
+                if "wrong_reveal" in faults:
+                    s_j = (s_j + 1) % rt.L
+                posts.append(self._bpost("beacon_reveal", rnd, me, s_j))
+                g("beacon postReveal", self._btx("postReveal", rnd, _b32(s_j)))
+        elif step == "recon":
+            view = self._board_view(rnd, log, self._slot_keys(rnd))
+            alarm = self._refuses(view, rnd)
+            if alarm is None:
+                revealed = valid_reveals(view, rnd, deals_on_board(view, rnd))
+                for j in qualified_dealers(view, rnd, n, t):
+                    if j in revealed or j == me:
+                        continue
+                    y = self._my_share(view, rnd, j)
+                    if y is not None:
+                        posts.append(self._bpost("beacon_recon", rnd, (j, me), y))
+                        g("beacon postReconShare", self._btx("postReconShare", rnd, self._addr(j), _b32(y)))
+        self.beacon_state = {r: v for r, v in self.beacon_state.items() if r >= rnd - 1}
+        return {"posts": posts, "gas": gas, "alarm": alarm}
+
+    # ------------------------------------------------------------ attestations of its own MPC outputs
+    def op_attest(self, rnd, what):
+        """Sign a digest of what this member's own observer client received from the MPC (the
+        coordinator never signs for a member)."""
+        import hashlib
+        from mpc.screen_mpc import parse_begin
+        from secure.signing import canon
+        info = self.rounds.get(int(rnd))
+        if info is None:
+            return None
+        cfg = self.mcfg
+        if what in ("link", "zk"):
+            if "begin" not in info:
+                return None
+            outs = parse_begin(info["begin"], cfg["n"], cfg["k"], cfg["c"], cfg["zk"], True, cfg["parties"],
+                               cfg["prime"])
+            if what == "link":
+                dig = hashlib.sha256(b"bcfl-link|" + canon([int(x) for x in outs["link"]])).digest()
+            else:
+                dig = hashlib.sha256(b"bcfl-zkout|" + canon([outs["coef"], outs["V1"], outs["V2"],
+                                                            [bool(b) for b in outs["in_range"]]])).digest()
+            kind = "verdict_attest"
+        elif what == "verdicts":
+            if "decide" not in info:
+                return None
+            dig = hashlib.sha256(b"bcfl-verdicts|" + canon([int(x) for x in info["decide"]])).digest()
+            kind = "verdict_attest"
+        elif what == "total":
+            if "total" not in info:
+                return None
+            dig = hashlib.sha256(b"bcfl-total|" + canon([int(x) for x in info["total"]])).digest()
+            kind = "total_attest"
+        else:
+            raise ValueError(what)
+        return self._bpost(kind, int(rnd), (what, self.index), dig)
+
+    def _own_checks(self, rnd, info, pub, outs):
+        """What the MPC's public 'present' and 'valid' inputs should have been, computed by this
+        member from the round's board -- the signed posts the coordinator relayed, checked against
+        the chain's anchors -- and from its own observer output. Returns (expected pres bits,
+        what was checked) or raises RuntimeError (the round is then void for this member)."""
+        from chainfl.beacon import seed_from_board
+        from chainfl.relay import EquivocationError
+        from server.aggregation_alg import secaggField as sf
+        from server.aggregation_alg.secaggVSS import qualified_clients
+        from server.aggregation_alg.zkSecAgg import ZKRound, pair_liars
+        if getattr(self, "pinned", None) is None:
+            raise RuntimeError("no pinned committee / server keys")
+        n, k = self.mcfg["n"], self.mcfg["k"]
+        view = self._board_view(rnd, pub["log"], info["sig_pks"])
+        try:
+            for phase in ("setup", "uploads", "outcome"):
+                view.check(rnd, phase)
+        except EquivocationError as e:
+            raise RuntimeError(f"relayed board does not match the chain: {e}")
+        t = pub.get("secagg_t")
+        qualified = qualified_clients(view, rnd, n, t) if t else list(range(n))
+        nuls = info["nuls"]
+        qualified = [i for i in qualified if i < len(nuls)]
+        checked = {"qualified": len(qualified), "proofs": 0}
+        liars = set()
+        valid = {i: True for i in qualified}
+        if self.mcfg["zk"]:
+            liars = set(pair_liars(view, rnd, qualified, pub["d"]))
+            seed = seed_from_board(view, rnd, pub["beacon_n"], pub["beacon_t"])
+            hs = sf.sketch_params_from_seed(seed, pub["d"], k)
+            zr = ZKRound(n, pub["d"], pub["rows"], view, rnd, None, None, self.mcfg["prime"])
+            zr.set_round_params(seed, hs)
+            for i in qualified:
+                if i in liars:
+                    continue
+                valid[i] = bool(zr.verify_mpc(i, outs, k))
+                checked["proofs"] += 1
+        exp = [0] * n
+        for i in qualified:
+            if i in liars or not valid[i]:
+                continue
+            link_ok = outs["link"][i] == int(self.view.upload_info[(rnd, nuls[i])]["linkCommit"]) % self.mcfg["prime"]
+            exp[i] = int(link_ok)
+        checked["liars"] = sorted(liars)
+        checked["invalid"] = sorted(i for i in qualified if not valid[i])
+        return exp, checked
+
+    def op_post_verdict(self, rnd, ran, public=None):
+        """The member's own verdicts: from what its observer client received from the MPC, from
+        the chain (link commitments, anchors) and from its own check of the round's board (who is
+        in the round, whose proof verifies) -- never from the coordinator's word. If the MPC's
+        'present' bits differ from what this member computed, the coordinator fed the MPC wrong
+        public inputs: the member posts the void root."""
         from chainfl.anonledger import post_verdicts
+        from mpc.screen_mpc import parse_begin
         self.view.sync()
         if self.ledger.verdictFinal(rnd):
             return {"posted": False, "void": None}
         info = self.rounds.get(rnd)
-        verdicts = None
-        if ran and info is not None and "decide" in info:
-            n, p_ = self.mcfg["n"], P
-            nzk = (self.mcfg["k"] + self.mcfg["c"] + 3 * n) if self.mcfg["zk"] else 0
-            beg, dec = info["begin"], info["decide"]
-            h = [x % p_ for x in beg[nzk:nzk + n]]
-            cm = [[x % p_ for x in beg[nzk + n * (1 + q):nzk + n * (2 + q)]] for q in range(self.mcfg["parties"])]
+        verdicts, why, checked = None, None, None
+        if not ran or info is None or "decide" not in info:
+            why = "no MPC decision this round"
+        elif public is None:
+            why = "no round data to check"
+        else:
+            cfg = self.mcfg
+            n, p_ = cfg["n"], cfg["prime"]
+            outs = parse_begin(info["begin"], n, cfg["k"], cfg["c"], cfg["zk"], True, cfg["parties"], p_)
+            dec = info["decide"]
             s_ok, c_ok, flag, pres = dec[:n], dec[n:2 * n], dec[2 * n:3 * n], dec[3 * n:4 * n]
             nuls = info["nuls"]
-            fault = any(info["commits"][s] is not None and cm[q][s] != int(info["commits"][s][q]) % p_
-                        for s in range(len(nuls)) for q in range(self.mcfg["parties"]))
-            if not fault:
+            fault = any(info["commits"][s] is not None and outs["cm"][q][s] != int(info["commits"][s][q]) % p_
+                        for s in range(len(nuls)) for q in range(cfg["parties"]))
+            try:
+                exp, checked = self._own_checks(rnd, info, public, outs)
+            except Exception as e:                    # cannot check: no verdicts from this member
+                exp, why = None, f"own check failed: {e}"
+            if fault:
+                why = "a member changed a share"
+            elif exp is not None and [int(x) for x in pres] != exp:
+                why = (f"MPC present bits {[int(x) for x in pres]} differ from this member's own check {exp}")
+            elif exp is not None:
                 verdicts = {}
                 for s, nul in enumerate(nuls):
-                    link_ok = h[s] == int(self.view.upload_info[(rnd, nul)]["linkCommit"])
-                    ok = pres[s] == 1 and s_ok[s] == 1 and c_ok[s] == 1 and flag[s] == 0 and link_ok
+                    ok = exp[s] == 1 and s_ok[s] == 1 and c_ok[s] == 1 and flag[s] == 0
                     verdicts[nul] = Z.ACCEPTED if ok else Z.REJECTED
+        self.last_why = why
+        out = {"void": verdicts is None, "why": why, "checked": checked}
         try:
             tx = post_verdicts(self.ledger, self.view, self.acct, rnd, verdicts)
         except Exception as e:                        # finalised in the meantime by other members
             if "verdicts final" in str(e):
-                return {"posted": False, "void": verdicts is None}
+                return dict(out, posted=False)
             raise
-        return {"posted": True, "void": verdicts is None, "gas": int(tx.gas_used)}
+        return dict(out, posted=True, gas=int(tx.gas_used))
 
     def op_stop(self):
         if self.party is not None:

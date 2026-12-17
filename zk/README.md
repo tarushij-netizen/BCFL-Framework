@@ -258,11 +258,43 @@ in the MPC before screening, or that never reached the MPC, gets the void root.
 - C1's in-round client role (masking, VSS boxes, signatures) is still simulated in the coordinator
   with the one-round keys the client agent hands over. These keys are fresh per round and say
   nothing about the client's other rounds.
-- The beacon dealers' secrets are still computed in the coordinator; their posts go from the
-  members' accounts.
-- The public "valid" input of the MPC (proof checks) comes from the coordinator, as in C1. The
-  members check the tag part (h) themselves; the Groth16 and C1 ZK proofs are public and anyone
-  can re-verify them.
+- ~~The beacon dealers' secrets are still computed in the coordinator.~~ Done (R2, below).
+- ~~The public "valid" input of the MPC comes from the coordinator.~~ The members check it
+  themselves (R1, below).
+
+**R1: the members check the MPC's public inputs themselves.** The coordinator feeds the MPC two
+public inputs: which slots are in the round ("present"), and whose C1 ZK proof verified ("valid").
+The MPC reveals their product per slot. Each member now computes these bits on its own:
+
+1. **Board.** The coordinator relays the round's signed posts. The member checks every post's
+   signature against pinned keys: committee and server keys pinned once, slot keys from the
+   clients' own share messages, which the upload proof binds on chain. It then compares the
+   digests for setup, uploads and outcome with the chain's anchors (`postAnchor`).
+2. **Present.** It computes qualified (`qualified_clients`) and the pair liars (`pair_liars`,
+   the verifying half of `ZKRound.pair_check`) from its own view.
+3. **Valid.** It computes the seed (`seed_from_board`), and verifies every slot's proof
+   (`ZKRound.verify_mpc`) against its own observer output.
+
+If the MPC's bits differ from its own, the coordinator fed the MPC wrong inputs. The member then
+posts the void root. The members' sum-check attestations were posted after the outcome anchor,
+so they now have their own kind, `total_attest`, in the final group. Before, a later reader's
+outcome check could not match.
+
+**R2: keys, beacon dealers and attestations in the member processes.**
+
+- Each member generates its signing key and its beacon box key in its own process. The registry
+  holds the public keys the members report, and the coordinator keeps no member key.
+- `RemoteBeacon` drives the beacon. Each member, in `MemberAgent.op_beacon`:
+  1. draws and deals its own secret;
+  2. decrypts its own shares and complains if needed;
+  3. answers complaints against itself;
+  4. checks the setup anchor on chain, then reveals;
+  5. publishes its shares of a dealer that withholds.
+
+  It signs its own posts and sends its own beacon transactions. Concurrent transactions get
+  their own gas estimate, so they can share a block.
+- The attestations of what the MPC revealed (tag hashes, ZK binding values, verdict bits, sum)
+  are computed by each member from its own observer output and signed by it.
 
 **Tests.**
 
@@ -271,7 +303,7 @@ in the MPC before screening, or that never reached the MPC, gets the void root.
 | `test_c2_p1.py` | circuits | 53/53 |
 | `test_c2_p2.py` | ledger | 54/54 |
 | `test_c2_p3.py` | hardened round on slots, in-process, plaintext screening | 18/18 |
-| `test_c2_p4.py` | 13 processes, MPC tag linking from shares, members' own verdicts, a cheating client and a cheating member, cost report, adversary-view dump and linkage attacks | 26/26 |
+| `test_c2_p4.py` | 13 processes, MPC tag linking from shares, members' own verdicts and own checks of the MPC inputs, members' own keys, beacon and attestations, a cheating client, member, coordinator and withholding dealer, cost report, adversary-view dump and linkage attacks | 35/35 |
 
 `test_c2_p4.py` (8 clients, 3 colluders, 10 rounds, one whitewash): the MPC's collusion flags equal
 the plaintext rule on the true identities in every round; client 7's wrong tag (round 3) is caught;

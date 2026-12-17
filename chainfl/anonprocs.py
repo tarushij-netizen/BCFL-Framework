@@ -41,6 +41,48 @@ class MemberProxy:
         return self.address
 
 
+class RemoteBeacon:
+    """BeaconCommittee's interface for the hardened round, with every dealer in its own member
+    process (MemberAgent.op_beacon): each member draws its secret, deals it, decrypts its own
+    shares, complains, answers, checks the setup anchor on chain, reveals and helps rebuild, and
+    sends its own transactions. The coordinator only relays the members' signed posts to the board
+    and hands each member the round's posts so far; the seed is computed from the board alone."""
+
+    def __init__(self, system, board, n, t):
+        self.sys, self.board, self.n, self.t = system, board, n, t
+        self.members = list(range(1, n + 1))
+        self.alarms = []
+        self.ids = None                      # nothing to sign here: each member signs its own posts
+
+    def _log(self, rnd):
+        from chainfl.board import CLOSED_KINDS, OPEN_KINDS
+        base = getattr(self.board, "base", self.board)
+        return [(kind, a, k, v, sg) for kind in sorted(OPEN_KINDS | CLOSED_KINDS)
+                for a, k, v, sg in base.signed_entries(kind, rnd)]
+
+    def _step(self, rnd, step):
+        log = [] if step == "deal" else self._log(rnd)
+        replies = c2net.call_all(self.sys.members, "beacon", rnd=rnd, step=step, log=log, n=self.n, t=self.t)
+        for m, r in zip(self.members, replies):
+            for label, gs in r["gas"].items():
+                self.sys.gas.setdefault(label, []).extend(gs)
+            if r["alarm"]:
+                from chainfl.relay import EquivocationError
+                self.alarms.append((m, EquivocationError(("member", m), rnd, "setup", r["alarm"])))
+            for kind, _r, author, key, value, sig in r["posts"]:
+                self.board.post(kind, rnd, author, key, value, sig)
+
+    def run_open_phase(self, rnd):
+        for step in ("deal", "complain", "answer"):
+            self._step(rnd, step)
+
+    def run_closed_phase(self, rnd):
+        from chainfl.beacon import seed_from_board
+        self._step(rnd, "reveal")
+        self._step(rnd, "recon")
+        return seed_from_board(self.board, rnd, self.n, self.t)
+
+
 class ProcessAnonSystem(AnonSystem):
     def __init__(self, n_clients, malicious=(), epoch_len=Z.E, out_prefix="results/run_onchain", sybil=0,
                  rep_init=0.75, rep_tau=0.6, probation=0, reward_tau=0.9, fund_per_epoch=10 ** 18,
@@ -66,6 +108,7 @@ class ProcessAnonSystem(AnonSystem):
         self.proof_seconds = 0.0
         self.proof_ms = {}                               # circuit -> each proof's time, as its client measured it
         self.c2_wall = []                                # per round: wall time of begin_round + end_round
+        self.member_reports = {}                         # round -> each posting member's report (void, why, checked)
         self._mpc_rounds = set()
         self.mpc = None
 
@@ -154,7 +197,7 @@ class ProcessAnonSystem(AnonSystem):
         mpc.start()
         for o, p in enumerate(self.members):
             p.call("connect_observer", root=mpc.root, port=mpc.port, parties=mpc.parties,
-                   client_id=mpc.n + 1 + o, n=mpc.n, k=mpc.k, c=mpc.c, zk=mpc.zk)
+                   client_id=mpc.n + 1 + o, n=mpc.n, k=mpc.k, c=mpc.c, zk=mpc.zk, prime=mpc.prime)
         mpc.feed = self._feed
         mpc.observe = lambda stage, cnt: c2net.call_all(self.members, "observe", stage=stage, count=cnt)
         self.mpc = mpc
@@ -199,22 +242,60 @@ class ProcessAnonSystem(AnonSystem):
             slots.share_commits[s] = list(r["commits"])
         return slots
 
-    def end_round(self, rnd, slots, accepted_slots):
+    members_send_beacon = True                           # ChainBoard: members send their own beacon txs
+
+    def member_keys(self):
+        """{m: signing pk} of the members (each generated its key in its own process)."""
+        return {m + 1: p.hello["sign_pk"] for m, p in enumerate(self.members)}
+
+    def beacon(self, board):
+        return RemoteBeacon(self, board, len(self.members), int(self.ledger.threshold()))
+
+    def pin_keys(self, members, server):
+        """The committee's signing and box keys, the server's signing key and the members'
+        addresses, pinned in every member once (a key registry on chain in a deployment)."""
+        boxes = {m + 1: p.hello["box_pk"] for m, p in enumerate(self.members)}
+        addrs = {m + 1: p.hello["address"] for m, p in enumerate(self.members)}
+        ok = c2net.call_all(self.members, "pin_keys", members=members, server=server, boxes=boxes, addresses=addrs)
+        if not all(ok):
+            raise RuntimeError("a member refused the keys (not its own, or they differ from the pinned ones)")
+
+    def attest(self, m, rnd, what):
+        """Member m's own signed attestation of what its observer received (None: it saw nothing)."""
+        return self.members[m - 1].call("attest", rnd=rnd, what=what)
+
+    def beacon_fault(self, m, name, rnd):
+        return self.members[m - 1].call("beacon_fault", name=name, rnd=rnd)
+
+    @staticmethod
+    def _round_payload(rnd, public):
+        """The round's signed posts as the coordinator relays them (each member checks them
+        against the chain's anchors and the signatures itself) and the public round parameters."""
+        if public is None or public.get("rnd") != rnd:
+            return None
+        from chainfl.board import CLOSED_KINDS, OPEN_KINDS
+        base = public["board"]
+        log = [(kind, a, k, v, sg) for kind in sorted(OPEN_KINDS | CLOSED_KINDS)
+               for a, k, v, sg in base.signed_entries(kind, rnd)]
+        return dict({k: public[k] for k in ("rows", "d", "secagg_t", "beacon_n", "beacon_t")}, log=log)
+
+    def end_round(self, rnd, slots, accepted_slots, public=None):
         """The members post the verdict root themselves (from their own MPC outputs); a round
         without an MPC run (stopped before it) is void."""
         t0 = time.perf_counter()
-        self._end_round(rnd)
+        self._end_round(rnd, self._round_payload(rnd, public))
         if self.c2_wall:
             self.c2_wall[-1] += time.perf_counter() - t0
 
-    def _end_round(self, rnd):
+    def _end_round(self, rnd, payload=None):
         if not self.ledger.roundClosed(rnd):
             self._gas("closeRound", close_round(self.ledger, self.server, rnd))
         ran = rnd in self._mpc_rounds and (self.mpc is None or rnd not in self.mpc.closed_early)
         for p in self.members:
             if self.ledger.verdictFinal(rnd):
                 break
-            r = p.call("post_verdict", rnd=rnd, ran=ran)
+            r = p.call("post_verdict", rnd=rnd, ran=ran, public=payload)
+            self.member_reports.setdefault(rnd, []).append(r)
             if r.get("posted"):
                 self.gas.setdefault("postVerdictRoot", []).append(r["gas"])
         if not self.ledger.verdictFinal(rnd):

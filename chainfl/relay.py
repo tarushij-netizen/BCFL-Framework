@@ -37,7 +37,8 @@ class EquivocationError(RuntimeError):
 
 
 SERVER_KINDS = {"round_accepted", "aggregate", "round_outcome", "zk_liar"}
-MEMBER_KINDS = {"beacon_deal", "beacon_complaint", "beacon_open", "beacon_reveal", "beacon_recon", "verdict_attest"}
+MEMBER_KINDS = {"beacon_deal", "beacon_complaint", "beacon_open", "beacon_reveal", "beacon_recon", "verdict_attest",
+                "total_attest"}
 
 
 def role_of(kind, author):

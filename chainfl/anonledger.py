@@ -74,7 +74,7 @@ def deploy(server, committee, threshold=3, params=None, tier_weight=None):
                                [v.address for v in verifiers], frm)
 
 
-def send(fn, *args, sender, value=0):
+def send(fn, *args, sender, value=0, gas_limit=None):
     """fn(*args) as a transaction from `sender`. Brownie sometimes reports a mined transaction
     as "dropped" (its nonce poll races the node's transaction index); then the receipt is
     fetched from the node instead of failing a transaction that went through."""
@@ -83,6 +83,8 @@ def send(fn, *args, sender, value=0):
     tx_args = {"from": sender, "silent": True}
     if value:
         tx_args["value"] = value
+    if gas_limit:
+        tx_args["gas_limit"] = int(gas_limit)
     try:
         return fn(*args, tx_args)
     except TransactionError as e:

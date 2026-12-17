@@ -16,7 +16,8 @@ rules on chain.
 OPEN_KINDS = {"upload_commit", "beacon_deal", "beacon_complaint", "beacon_open",
               "secagg_deal", "secagg_complaint", "secagg_open", "zk_commit"}
 CLOSED_KINDS = {"beacon_reveal", "beacon_recon", "round_outcome", "secagg_reveal",
-                "verdict_attest", "round_accepted", "aggregate", "zk_dispute", "zk_proof", "zk_liar"}
+                "verdict_attest", "round_accepted", "aggregate", "zk_dispute", "zk_proof", "zk_liar",
+                "total_attest"}
 
 # Phase 4: the server anchors a digest of these groups of posts (on chain with --onchain); every
 # reader compares the digest of its own view before acting on it.
@@ -24,7 +25,9 @@ ANCHOR_PHASES = {
     "setup": ("secagg_deal", "secagg_complaint", "secagg_open", "beacon_deal", "beacon_complaint", "beacon_open"),
     "uploads": ("upload_commit", "zk_commit"),
     "outcome": ("beacon_reveal", "beacon_recon", "verdict_attest", "round_accepted", "zk_dispute", "zk_proof"),
-    "final": ("secagg_reveal", "aggregate", "round_outcome", "zk_liar"),
+    # total_attest: the members' attestations of the MPC's sum of accepted sketches, made after the
+    # outcome is anchored (so they belong to the final group, not to the outcome one)
+    "final": ("secagg_reveal", "aggregate", "round_outcome", "zk_liar", "total_attest"),
 }
 
 
