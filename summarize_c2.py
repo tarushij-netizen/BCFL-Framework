@@ -75,6 +75,10 @@ def runs(directory):
         sp = f[:-4] + "_onchain_summary.csv"
         d["summary"] = load(sp)[0] if os.path.exists(sp) else {}
         d["base"] = f[:-4]
+        if attacked and d["summary"].get("attacker_uploads_included_while_attacking", "") != "":
+            # on-off / sleeper: count only the rounds in which the attackers attack
+            d["mal_in"] = num(d["summary"], "attacker_uploads_included_while_attacking")
+            d["mal_of"] = num(d["summary"], "attacker_uploads_while_attacking")
         g[(os.path.basename(os.path.dirname(f)), key)].append(d)
     return g
 
@@ -117,7 +121,8 @@ emit("## Rewards and stake (C2)\n")
 emit("Rewards vest over 3 epochs (claims from the end of epoch 2) and are paid after a 2-epoch claim "
      "window: in 30 rounds (6 epochs) epochs 0 and 1 are paid. Shares are of all wei paid.\n")
 emit("| run | n | honest reward share | attacker reward share | attacker reward (ETH) | Sybil reward share | "
-     "attacker new identities | attacker stake (ETH) | final acc (%) | final ASR (%) | attacker uploads in |")
+     "attacker new identities | attacker stake (ETH) | final acc (%) | final ASR (%) | "
+     "attacker uploads in (of those made while attacking) |")
 emit("|---|---|---|---|---|---|---|---|---|---|---|")
 order = [("main", f"{s}_{a}_c2") for s in ("iid", "noniid") for a in ATKS] + \
         [("c2attack", f"noniid_{n}") for n in ("whitewash", "sybil", "onoff", "sleeper", "nocol",
@@ -130,7 +135,9 @@ for key in order:
          f"{sm(rs, 'attacker_reward_eth', '{:.3f}')} | {sm(rs, 'sybil_reward_share')} | "
          f"{sm(rs, 'attacker_new_identities', '{:.1f}')} | {sm(rs, 'attacker_stake_eth', '{:.2f}')} | "
          f"{ms([r['acc'] for r in rs])} | {ms([r['asr'] for r in rs if r['asr'] is not None])} | "
-         f"{ms([r['mal_in'] for r in rs if r['mal_in'] is not None], '{:.0f}')} |")
+         f"{ms([r['mal_in'] for r in rs if r['mal_in'] is not None], '{:.0f}')}"
+         + (f" (of {ms([r['mal_of'] for r in rs if 'mal_of' in r], '{:.0f}')})" if any('mal_of' in r for r in rs) else "")
+         + " |")
 emit()
 
 # ------------------------------------------------------------------------------------- linkage
