@@ -94,6 +94,7 @@ if __name__=="__main__":
     parser.add_argument('--whitewash', action='store_true',
                         help="repsketch: an attacker below --rep-tau re-registers as a new identity (fresh reputation)")
     parser.add_argument('--rounds', type=int, default=None, help="Override communication rounds")
+    parser.add_argument('--clients', type=int, default=None, help="Override the number of clients")
     parser.add_argument('--non-iid', action='store_true', help="Dirichlet split")
     parser.add_argument('--alpha', type=float, default=None, help="Dirichlet alpha (smaller = more skewed)")
     parser.add_argument('--seed', type=int, default=None)
@@ -111,6 +112,8 @@ if __name__=="__main__":
         random.seed(args.seed); np.random.seed(args.seed); torch.manual_seed(args.seed)
     if args.rounds is not None:
         global_args['communication_round'] = args.rounds
+    if args.clients is not None:
+        global_args['client_num'] = args.clients
     if args.non_iid:
         global_args['non-iid'] = True
     if args.alpha is not None:
@@ -123,6 +126,7 @@ if __name__=="__main__":
     global_args['whitewash'] = args.whitewash
     global_args['sybil'] = args.sybil
     global_args['c2_dump'] = args.c2_dump
+    global_args['seed'] = args.seed
     global_args['backdoor_target'] = args.backdoor_target
     global_args['poison_frac'] = args.poison_frac
     if args.no_client_test:

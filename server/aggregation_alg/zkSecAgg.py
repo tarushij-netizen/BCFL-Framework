@@ -206,6 +206,25 @@ class ZKRound:
                         self.liars.setdefault(who, f"pair commitment with {other} is wrong")
         return sorted(found)
 
+    def dispute(self, i, qualified):
+        """Client i's half of pair_check (C2 R3, in its own process): for every pair with a
+        qualified client whose commitment to their pair mask differs from its own, it reveals its
+        DH point with a DLEQ proof, so anyone can tell which of the two committed wrongly."""
+        if i in self._f("refuse_dispute"):
+            return
+        com = self.commits(i)
+        deals = deals_on_board(self._v(i), self.rnd)
+        mine = com.get(i)
+        if mine is None:
+            return
+        for j in qualified:
+            if j == i or com.get(j) is None or mine["Cp"].get(j) == com[j]["Cp"].get(i):
+                continue
+            K = rt.mul(deals[j]["pk"], self.frnd._sk[i])
+            pf = zk.prove_dleq(self.frnd._sk[i], _B(), deals[i]["pk"], deals[j]["pk"], K,
+                               b"bcfl-dispute|%d" % self.rnd)
+            self._post("zk_dispute", i, (i, j), {"K": K, "dleq": pf})
+
     # ------------------------------------------------------------------ client: prove
     def prove_plain(self, i, sketch, seed_hs):
         """Plaintext screening: the server receives sketch and q in the clear (as before)."""

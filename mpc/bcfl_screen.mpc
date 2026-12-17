@@ -166,7 +166,9 @@ def poseidon(*xs):
 
 
 listen_for_clients(PORT)
-for _ in range(N + 1 + OBS):
+# C2 (LINK): the data clients are anonymous slots that change every round, so each one connects
+# for its round only (accepted and closed in _round); the coordinator and the observers stay
+for _ in range((0 if LINK else N) + 1 + OBS):
     accept_client_connection(PORT)
 print_ln('bcfl_screen: %s clients + coordinator connected', N)
 
@@ -199,6 +201,13 @@ def _round():
         for o in range(1 + OBS):
             coord[o] = COORD + o
 
+        if LINK:                                # this round's slots connect now
+            npres = sum(present)
+
+            @for_range(npres)
+            def _(_):
+                accept_client_connection(PORT)
+
         # clients outside this round's qualified set (Phase 3: failed VSS) send nothing
         for i in range(N):
             @if_e(present[i])
@@ -209,6 +218,8 @@ def _round():
                     prof[i].assign_vector(sint.concat(x[K:K + C]))
                 if ZK:
                     mus[i].assign_vector(sint.concat(x[K + C:K + C + 2]))
+                if LINK:
+                    closeclientconnection(regint(i))
 
             @else_
             def _():

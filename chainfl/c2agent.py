@@ -18,6 +18,8 @@ the MPC's decision it builds the round's verdict tree from its own observed outp
 and posts the root from its own account; it also sends the member's C1 board posts.
 """
 import argparse
+
+import numpy as np
 import os
 import secrets
 import subprocess
@@ -156,13 +158,177 @@ class ClientAgent(_Agent):
         inp, _ = self.w.upload_input(self.view.states, rnd, Z.field_of(kh), agg, rho=rho)
         a, b, c = self._prove("upload", inp)
         entry = (a, b, c, inp["stateRoot"], inp["nullifier"], kh, inp["linkCommit"], inp["tier"])
+        self.rkeys = getattr(self, "rkeys", {})
+        self.rkeys[rnd] = {"ident": ident, "box": box, "nullifier": int(inp["nullifier"]), "tier": int(inp["tier"])}
+        self.rkeys = {r: v for r, v in self.rkeys.items() if r >= rnd - 1}
         for p, port in enumerate(self.member_ports):   # each member gets its own share, directly
             conn = c2net.connect(port)
             conn.send({"rnd": rnd, "nullifier": inp["nullifier"], "tag": tsh[p], "rho": rsh[p], "salt": salts[p],
                        "commits": cms, "sig_pk": ident.pk, "box_pk": box.pk})
             conn.close()
-        return {"entry": entry, "sig_sk": ident.private_bytes(), "box_sk": box.private_bytes(), "commits": cms,
-                "ms": self.last_ms}
+        out = {"entry": entry, "sig_pk": ident.pk, "box_pk": box.pk, "commits": cms, "ms": self.last_ms}
+        if not getattr(self, "remote", False):         # C1's client role still simulated by the coordinator
+            out.update(sig_sk=ident.private_bytes(), box_sk=box.private_bytes())
+        return out
+
+    # ------------------------------------------------------------ C2 R3: training and the C1 client role
+    def op_pin_keys(self, members, server, **_):
+        keys = ({int(m): bytes(pk) for m, pk in members.items()}, bytes(server))
+        if getattr(self, "pinned", None) is None:
+            self.pinned = keys
+        return self.pinned == keys
+
+    def op_setup_c1(self, cfg):
+        """Public parameters of the C1 round (and the MPC's address); and, if given, the training
+        configuration (the client's data shard indices, model, trainer)."""
+        self.c1cfg = dict(cfg)
+        self.c1 = {}
+        self.local = {}
+        self.trainer = None
+        if cfg.get("training") is not None:
+            from chainfl.c2train import LocalTrainer
+            self.trainer = LocalTrainer(dict(cfg["training"], index=self.index))
+        else:
+            _no_torch()
+        return True
+
+    def op_set_attack(self, c1_attack, attack):
+        """Test hook: change this (malicious) client's protocol attack from the next round on."""
+        self.c1cfg["c1_attack"], self.c1cfg["attack"] = c1_attack, attack
+        return True
+
+    def op_set_global(self, state):
+        self.global_state = state
+        if self.trainer is not None:
+            self.trainer.load(state)
+        return True
+
+    def op_train(self, rnd, local_state=None):
+        """Train this round locally (or, in the synthetic protocol test, take the given model);
+        nothing is returned: the update stays here."""
+        if self.trainer is not None:
+            self.local[rnd] = self.trainer.train(rnd, self.global_state)
+        else:
+            self.local[rnd] = local_state
+        self.local = {r: v for r, v in self.local.items() if r >= rnd - 1}
+        return True
+
+    def _attacking(self, rnd):
+        from client.poisonedLoader import SCHEDULE, attack_on
+        cfg = self.c1cfg
+        SCHEDULE.update({"mode": cfg.get("attack_mode", "always"), "period": cfg.get("attack_period", 5),
+                         "round": int(rnd)})
+        return bool(cfg.get("malicious")) and attack_on(rnd)
+
+    def _vectors(self, rnd, me, qualified):
+        """What it masks, commits to and reports a sketch of (an attacker's cover, per c1_attack)."""
+        from server.aggregation_alg import secaggField as sf
+        from server.aggregation_alg.similarityAgg import _flatten, _float_keys
+        from server.aggregation_alg.sketchSecAgg import count_sketch_params
+        cfg = self.c1cfg
+        keys = _float_keys(self.global_state)
+        ref = _flatten(self.global_state, keys)
+        u = _flatten(self.local[rnd], keys) - ref
+        w = float(cfg["tier_w"][self.rkeys[rnd]["tier"]])
+        atk = cfg.get("c1_attack", "none")
+        x = sf.encode_int(w * u)
+        if atk in ("none", "badshare", "badreveal") or not self._attacking(rnd):
+            return x, x, x, {}
+        if cfg.get("attack") != "signflip":
+            raise ValueError("c1_attack needs attack='signflip' (the attacker's cover update is -u/scale)")
+        cover = -u / float(cfg.get("attack_scale", 5.0))
+        c = sf.encode_int(w * cover)
+        if atk == "sketchlie":
+            return x, x, c, {}
+        if atk == "commitlie":
+            return x, c, c, {}
+        if atk == "pairlie":
+            others = [j for j in qualified if j != me]
+            return x, c, c, ({"pair_lie": {(me, others[0])}} if others else {})
+        if atk == "nullspace":                       # poison only where the expected sketch is blind
+            d = len(u)
+            h, s_ = count_sketch_params(d, int(cfg["k"]), int(cfg["seed"] * 100003 + rnd) + 7)
+            xn = sf.encode_int(w * (cover + sf.null_space_project(u - cover, h.astype(np.int64), s_, int(cfg["k"]))))
+            return xn, xn, xn, {}
+        raise ValueError(f"unknown c1_attack {atk!r}")
+
+    def _slots(self, rnd, slot_pub):
+        """The round's slot public keys, each checked against what its upload proof bound on chain."""
+        from chainfl.anonsystem import round_key_hash
+        self.view.sync()
+        nuls = sorted(self.view.uploads.get(rnd, []))
+        keys, boxes = {}, {}
+        for s, (spk, bpk, cms) in slot_pub.items():
+            s = int(s)
+            if s < len(nuls) and bytes(self.view.upload_info[(rnd, nuls[s])]["uploadHash"]) == \
+                    round_key_hash(rnd, spk, bpk, cms):
+                keys[s], boxes[s] = spk, bpk
+        return nuls.index(self.rkeys[rnd]["nullifier"]), keys, boxes
+
+    def op_c1(self, rnd, step, log, slot_pub, **kw):
+        """One step of this client's part of the C1 round (chainfl/c1client.py)."""
+        from chainfl.c1client import AgentBoard, C1Client
+        rnd = int(rnd)
+        cfg = self.c1cfg
+        from server.aggregation_alg import secaggField as sf
+        me, keys, boxes = self._slots(rnd, slot_pub)
+        n_r = len(self.view.uploads.get(rnd, []))     # this round's slots
+        t_r = int(cfg.get("t") or sf.malicious_threshold(n_r))
+        board = AgentBoard(self.ledger, rnd, log, self.pinned[0], self.pinned[1], keys, ("client", me))
+        if step == "deal":
+            atk = cfg.get("c1_attack", "none")
+            faults = {}
+            if atk in ("badshare", "badreveal") and self._attacking(rnd):
+                faults = ({"bad_share": {(me, j) for j in range(n_r) if j != me}, "ignore_complaints": {me}}
+                          if atk == "badshare" else {"wrong_reveal": {me}})
+            r = self.rkeys[rnd]
+            self.c1[rnd] = C1Client(me, n_r, cfg["d"], rnd, t_r, r["ident"], r["box"], boxes,
+                                    cfg["rows"], cfg["k"], cfg["prime"], (cfg["beacon_n"], cfg["beacon_t"]),
+                                    cfg["members_t"], faults)
+            self.c1 = {q: v for q, v in self.c1.items() if q >= rnd - 1}
+            return {"posts": self.c1[rnd].deal(board)}
+        cl = self.c1[rnd]
+        if step == "complain":
+            return {"posts": cl.complain(board)}
+        if step == "answer":
+            return {"posts": cl.answer(board)}
+        if step == "upload":
+            from server.aggregation_alg.secaggVSS import qualified_clients
+            qual = qualified_clients(board, rnd, n_r, t_r)
+            x, com, rep, zf = self._vectors(rnd, me, qual)
+            cl.zk.faults.update({k_: set(v) for k_, v in zf.items()})
+            return cl.upload(board, x, com, rep)
+        if step == "dispute":
+            return {"posts": cl.dispute(board)}
+        if step == "mpc_input":
+            from mpc.screen_mpc import _load_client_lib, connect_slot, send_and_close
+            vals = cl.mpc_values(board, cfg["class_check"])
+            lib = _load_client_lib(cfg["mpc_root"])
+            send_and_close(connect_slot(lib, cfg["mpc_root"], cfg["mpc_parties"], cfg["mpc_port"], me), vals)
+            return {"posts": []}
+        if step == "prove":
+            return cl.prove(board, kw["outs"])
+        if step == "reveal":
+            return cl.reveal(board, kw["links"])
+        if step == "liars":
+            claims = [v for a, k_, v in board.entries("zk_liar", rnd) if k_ == "liars"]
+            return cl.reveal_liars(board, claims[0] if claims else {})
+        if step == "model":
+            from server.aggregation_alg.sketchSecAgg import sketchSecAggAggregator as A
+            state = kw["state"]
+            ok = cl.check_model(board, A.model_hash(state, kw.get("keys")))
+            if ok:
+                self.global_state = state
+                if self.trainer is not None:
+                    self.trainer.load(state)
+            return {"accepted": bool(ok), "posts": []}
+        if step == "collude":                        # test: split_accepted, a colluding attacker
+            return {"share": cl.holder_shares(int(kw["victim"])) if cfg.get("malicious") else None, "posts": []}
+        if step == "eval_sketch":                    # evaluation only: what a plaintext screening would see
+            from server.aggregation_alg.sketchSecAgg import sketchSecAggAggregator as A
+            q = A._q_of(cl.rep, cfg["rows"]) if (cfg["class_check"] and cl.rep is not None) else []
+            return {"sketch": [int(v) for v in getattr(cl, "sketch", [])], "q": [int(v) for v in q], "posts": []}
+        raise ValueError(step)
 
     # ------------------------------------------------------------ epoch
     def op_update_payload(self, epoch, exit_to=None):
@@ -612,13 +778,42 @@ class MemberAgent(_Agent):
         return True
 
 
+def _no_legacy_chain():
+    """The VeryFL client classes import chainfl.interact, which at import loads the Brownie
+    project, connects and deploys the legacy contracts from the node's first account. An agent
+    has its own chain connection (anonledger.connect) and must not do that, so the module is a
+    stub here."""
+    import types
+    stub = types.ModuleType("chainfl.interact")
+
+    class chainProxy:                                   # noqa: N801 - the name the trainers import
+        pass
+    stub.chainProxy, stub.chain_proxy = chainProxy, None
+    sys.modules["chainfl.interact"] = stub
+
+
+def _no_torch():
+    """A process that never trains (a committee member; a client of the synthetic protocol
+    test) does not need PyTorch: the aggregation helpers it imports only reach it through the
+    VeryFL client base class, which is stubbed here (13 processes x torch does not fit small
+    machines)."""
+    import types
+    if "client.clients" not in sys.modules:
+        stub = types.ModuleType("client.clients")
+        stub.Client = object
+        sys.modules["client.clients"] = stub
+
+
 def main():
+    _no_legacy_chain()
     ap = argparse.ArgumentParser()
     ap.add_argument("--role", choices=["client", "member"], required=True)
     ap.add_argument("--index", type=int, required=True)
     ap.add_argument("--coord-port", type=int, required=True)
     ap.add_argument("--share-port", type=int)
     a = ap.parse_args()
+    if a.role == "member":
+        _no_torch()
     agent = ClientAgent(a.index) if a.role == "client" else MemberAgent(a.index, a.share_port)
     conn = c2net.connect(a.coord_port)
     conn.send({"role": a.role, "index": a.index, **agent.op_hello()})
@@ -629,7 +824,7 @@ def main():
             res = getattr(agent, "op_" + op)(**req)
         except Exception:
             res = {"error": traceback.format_exc(limit=6)}
-        conn.send(res)
+        conn.send(c2net.to_wire(res))
         if op == "stop":
             break
 

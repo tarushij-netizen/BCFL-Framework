@@ -227,7 +227,7 @@ relayer accounts).
 |---|---|---|
 | client agent (one per client, `ClientAgent`) | its secret sk, all its states (current and whitewashed wallets), its registration and payout accounts, its prover, its own chain view | registers; proves join / upload / update / exit / claim; per round makes the round keys, secret-shares its tag and ρ, sends each member its share directly |
 | member agent (one per member, `MemberAgent`) | its chain account, its MPC party (its stdin = its private input), its MPC observer client, the shares it received | inputs its shares to the MPC; computes the round's verdicts from its own MPC outputs and the chain; posts the verdict root and its C1 board posts from its own account |
-| coordinator (`ProcessAnonSystem`) | server and relayer accounts, the clients' MPC data clients (sketches), the one-round C1 keys | submits uploads, closes rounds, relays joins/updates/claims/exits, funds, withdraws |
+| coordinator (`ProcessAnonSystem`) | server and relayer accounts, the clients' public one-round keys | submits uploads, closes rounds, relays joins/updates/claims/exits and the clients' C1 board posts, funds, withdraws |
 
 Channels (`chainfl/c2net.py`): authenticated local sockets, a per-run key. The coordinator never
 receives sk, a state, a tag, ρ or a share.
@@ -255,9 +255,8 @@ in the MPC before screening, or that never reached the MPC, gets the void root.
 - Network anonymity stays an assumption (as in the threat model). The coordinator knows which
   socket is which agent; its code uses that only for the results (who was paid, for the reward
   table).
-- C1's in-round client role (masking, VSS boxes, signatures) is still simulated in the coordinator
-  with the one-round keys the client agent hands over. These keys are fresh per round and say
-  nothing about the client's other rounds.
+- ~~C1's in-round client role (masking, VSS boxes, signatures) is still simulated in the
+  coordinator.~~ Done (R3, below).
 - ~~The beacon dealers' secrets are still computed in the coordinator.~~ Done (R2, below).
 - ~~The public "valid" input of the MPC comes from the coordinator.~~ The members check it
   themselves (R1, below).
@@ -296,6 +295,40 @@ outcome check could not match.
 - The attestations of what the MPC revealed (tag hashes, ZK binding values, verdict bits, sum)
   are computed by each member from its own observer output and signed by it.
 
+**R3: each client runs its own C1 part and trains in its own process.** Before R3 the training
+process trained every client and ran C1's client steps with the one-round keys the agents handed
+over, so it saw every plaintext update. Now the coordinator holds only the clients' public
+one-round keys (signing, box, ZK commitment key) and sends no private key anywhere.
+
+- **Training** (`chainfl/c2train.py`, `LocalTrainer`). The client agent loads the dataset and
+  its own shard (the indices Task drew), builds the model, and trains on the global model it
+  receives each round. Attacks (label flip, backdoor, sign flip, noise, free rider, on-off and
+  sleeper schedules) and DP clipping/noise run there too. The server never gets a model update.
+- **C1 client steps** (`chainfl/c1client.py`, `C1Client`, driven by `ClientAgent.op_c1`): VSS
+  deal, complaints and answers, masked upload with ZK commitment, pair disputes (DLEQ), MPC
+  input (the client's own data client sends its sketch to the 5 MPC parties and closes), the ZK
+  proof, the reveal of its holder shares, the late liar check, and the check of the delivered
+  global model. Before every step the agent rebuilds the board itself (`AgentBoard`: the relayed
+  signed log, signatures against pinned keys, anchors from chain) and refuses if its view
+  differs from an anchored digest. The slot keys it trusts are the ones the chain binds
+  (`roundKeyHash`).
+- **MPC data clients.** `bcfl_screen.mpc` in link mode accepts one connection per present slot per
+  round, so each client connects on its own; the coordinator connects no data client.
+- **C1 attacks** run in the attacker's own process: `sketchlie`, `commitlie`, `pairlie`,
+  `badshare`, `badreveal`, `nullspace`. A client sent a changed global model (`wrong_model`)
+  detects it itself and asks for the anchored one.
+- **Models on the wire** travel as numpy arrays (`c2net.to_wire`; same bytes, so model hashes
+  do not change). Torch's own pickling of tensors goes through shared memory and fails across
+  these authenticated connections.
+- **Memory.** Every training client is a process with its own torch, so a run needs about
+  (clients × one torch process) plus the provers. On a small machine, `BCFL_C2_PAR=2` lets at
+  most 2 agents prove at once (each still proves in its own process; only `c2_wall_s_per_round`
+  grows), and `test.py --clients N` sets the number of clients.
+- **Evaluation only.** With `--dump-screening` the agents also report the sketches and class
+  inputs they fed the MPC, and the run writes them to its folder (same layout as before), so
+  the linkage attacks can use them as the strongest baseline. No part of the protocol reads
+  them.
+
 **Tests.**
 
 | test | checks | result |
@@ -303,7 +336,8 @@ outcome check could not match.
 | `test_c2_p1.py` | circuits | 53/53 |
 | `test_c2_p2.py` | ledger | 54/54 |
 | `test_c2_p3.py` | hardened round on slots, in-process, plaintext screening | 18/18 |
-| `test_c2_p4.py` | 13 processes, MPC tag linking from shares, members' own verdicts and own checks of the MPC inputs, members' own keys, beacon and attestations, a cheating client, member, coordinator and withholding dealer, cost report, adversary-view dump and linkage attacks | 35/35 |
+| `test_c2_p4.py` | 13 processes, MPC tag linking from shares, members' own verdicts and own checks of the MPC inputs, members' own keys, beacon and attestations, a cheating client, member, coordinator and withholding dealer, cost report, adversary-view dump and linkage attacks; R3: the server holds no update, sketch or client private key | 38/38 |
+| `test_c2_r3.py` | 13 processes, every C1 client and server attack with the clients' C1 part in their own processes (one attack per round, 12 rounds) | 13/13 |
 
 `test_c2_p4.py` (8 clients, 3 colluders, 10 rounds, one whitewash): the MPC's collusion flags equal
 the plaintext rule on the true identities in every round; client 7's wrong tag (round 3) is caught;

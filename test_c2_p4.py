@@ -17,6 +17,8 @@ whitewashes after epoch 0 (new account = new tag). Member 2 changes a share in r
   C  a new identity is not judged until it has W rounds of history
   D  nothing the MPC reveals links rounds
   E  separation: who holds what, and the members' own verdicts
+  E1 the clients run their C1 part themselves: deals, masked uploads, ZK commitments and proofs,
+     MPC inputs, share reveals and the model check (the server never gets an update)
   E2 the members check the MPC's public inputs themselves (board vs chain anchors, the proofs);
      a coordinator that drops a valid slot gets a void round
   E3 the members' signing keys, beacon dealers and attestations are in the member processes; a
@@ -75,6 +77,17 @@ ag.board = ChainBoard(anon)
 ag.beacon = anon.beacon(ag.board)                    # every dealer in its own member process
 ag.set_global_model({"w": np.zeros((10, 20)), "b": np.zeros(10)})
 
+# R3: every client runs its C1 part itself. The synthetic models below stand in for local
+# training: each client process gets its own model and nothing else leaves the test for it.
+from mpc.screen_mpc import BN254_R                                  # noqa: E402
+from server.aggregation_alg.similarityAgg import _float_keys        # noqa: E402
+_ref = ag.reference_model
+_rows = sketchSecAggAggregator._zk_rows(_float_keys(_ref), _ref, 210)
+anon.setup_remote(dict(n=N, d=210, t=None, rows=_rows, k=16, prime=BN254_R, beacon_n=5, beacon_t=3, members_t=3,
+                       class_check=False, tier_w=anon.tier_w, c1_attack="none", attack="none", seed=11,
+                       mpc_root=os.environ["BCFL_MPSPDZ"], mpc_port=14000, mpc_parties=5),
+                  training=None, global_state=_ref)
+
 rr = np.random.default_rng(21)
 D = 210
 g = rr.standard_normal(D)
@@ -86,6 +99,7 @@ shared = rr.standard_normal(D)
 shared *= 0.9 / np.linalg.norm(shared)
 ident = {c: 0 for c in range(N)}             # which account (identity) client c uses
 log = []
+model_alarms = []
 
 
 def models_for(rnd):
@@ -108,10 +122,13 @@ for r in range(ROUNDS):
     if r == BAD_ROUND:                        # member 2 inputs a changed tag share for slot 0
         anon.corrupt_member(BAD_MEMBER, BAD_ROUND)
     reps_before = [anon.rep_of(c) for c in range(N)]
+    anon.train(r, local_states=models_for(r))            # each client process holds its own model
     slots = anon.begin_round(r)
     ag.anon_slots = slots
     ag.c2_lie_valid = {r: slots.slot_of(LIE_CLIENT)} if r == LIE_ROUND else {}
-    ag.aggregate(models_for(r))
+    agg = ag.aggregate()                                  # the server gets no model at all
+    ag.deliver_global(agg, N)                             # every client checks the model itself
+    model_alarms.append(list(ag.last_model_alarms))
     acc = list(ag.last_checks_accepted) if ag.last_checks_accepted is not None else None
     anon.end_round(r, slots, acc, getattr(ag, "anon_public", None))
     anon.dump_view(r, slots, ag.mpc, VIEW, ag)
@@ -216,6 +233,20 @@ for x in log[:BAD_ROUND]:
     got = {n: x["vt"].lookup(n)[0] for n in x["nuls"]}
     ok &= want == got
 check("the members' verdicts (from their own MPC outputs + chain) equal the screening's accepted set", ok)
+
+# =========================================================================== E1
+print("\nE1. the clients run their C1 part themselves (R3)")
+check("the server received no model and no sketch: its upload pool is empty, it holds no client "
+      "round key (only the public ones) and no class input",
+      not getattr(ag, "model_pool", []) and ag._ids["client"] == {} and not ag.anon_slots.ids
+      and ag._q_ints is None and ag._box_keys is None)
+check("every round: each client checked the global model against the anchors itself and accepted it",
+      all(a_ == [] for a_ in model_alarms))
+check("every round: each client's own VSS deal, ZK commitment and upload signature are on the board, "
+      "signed with its round key (signatures verify against the keys its upload proof bound)",
+      all(len(ag.relay.view("server").entries("secagg_deal", r)) == N and
+          len(ag.relay.view("server").entries("zk_commit", r)) == N and
+          len(ag.relay.view("server").entries("upload_commit", r)) == N for r in range(ROUNDS)))
 
 # =========================================================================== E2
 print("\nE2. the members check the MPC's inputs themselves")

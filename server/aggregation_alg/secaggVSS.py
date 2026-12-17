@@ -173,17 +173,25 @@ class VSSSecAggRound:
       double_reveal     {holder}            holder posts both kinds of shares for every client
     """
 
-    def __init__(self, n, d, board, rnd, threshold=None, channel_keys=None, faults=None, identities=None):
+    def __init__(self, n, d, board, rnd, threshold=None, channel_keys=None, faults=None, identities=None,
+                 box_pk=None):
         """identities (Phase 4): {i: secure.signing.Identity} of the clients. Every post is then
-        signed, and every client reads its own view of the board (chainfl/relay.py)."""
+        signed, and every client reads its own view of the board (chainfl/relay.py).
+        box_pk (C2 R3): the slots' public box keys; then channel_keys holds only the private key
+        of the party running this object (one client process acts for its own slot only, and the
+        server's copy holds none)."""
         self.n, self.d, self.board, self.rnd = n, d, board, rnd
         self.ids = identities
         self.alarms = []                        # EquivocationErrors raised by clients that refused
         self.t = threshold or sf.malicious_threshold(n)
         if not 2 <= self.t <= n:
             raise ValueError(f"threshold {self.t} must be in [2, {n}]")
-        self.keys = channel_keys or {i: KeyPair() for i in range(n)}     # long-term box keys
-        self.box_pk = {i: k.pk for i, k in self.keys.items()}
+        if box_pk is not None:
+            self.keys = dict(channel_keys or {})
+            self.box_pk = dict(box_pk)
+        else:
+            self.keys = channel_keys or {i: KeyPair() for i in range(n)}     # long-term box keys
+            self.box_pk = {i: k.pk for i, k in self.keys.items()}
         self.faults = {k: set(v) for k, v in (faults or {}).items()}
         self._sk, self._b, self._shares = {}, {}, {}
         self.qualified = None
@@ -227,9 +235,9 @@ class VSSSecAggRound:
         self.qualified = qualified_clients(self.board, self.rnd, self.n, self.t)
         return self.qualified
 
-    def deal(self):
+    def deal(self, dealers=None):
         xs = [j + 1 for j in range(self.n)]
-        for i in range(self.n):
+        for i in (range(self.n) if dealers is None else dealers):
             sk, b = rt.random_scalar(), rt.random_scalar()
             sh_sk, C_sk = vss.deal(sk, self.t, xs)
             sh_b, C_b = vss.deal(b, self.t, xs)
@@ -263,8 +271,8 @@ class VSSSecAggRound:
             pass
         return opened_shares(view, self.rnd, deals).get((i, j))
 
-    def complain(self):
-        for j in range(self.n):
+    def complain(self, holders=None):
+        for j in (range(self.n) if holders is None else holders):
             deals = deals_on_board(self._v(j), self.rnd)
             for i in range(self.n):
                 if i == j:
@@ -273,8 +281,8 @@ class VSSSecAggRound:
                 if bad or (j, i) in self._f("false_complaint"):
                     self._post("secagg_complaint", j, (j, i), None)
 
-    def answer(self):
-        for i in range(self.n):
+    def answer(self, dealers=None):
+        for i in (range(self.n) if dealers is None else dealers):
             if i in self._f("ignore_complaints") or i not in self._shares:
                 continue
             for author, (j, ii), _ in self._v(i).entries("secagg_complaint", self.rnd):

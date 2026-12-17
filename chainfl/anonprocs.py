@@ -13,6 +13,8 @@ what changes is who holds what:
 Needs --screening mpc (the members' verdicts come from their own MPC outputs).
 """
 import os
+
+import numpy as np
 import subprocess
 import sys
 import time
@@ -86,7 +88,8 @@ class RemoteBeacon:
 class ProcessAnonSystem(AnonSystem):
     def __init__(self, n_clients, malicious=(), epoch_len=Z.E, out_prefix="results/run_onchain", sybil=0,
                  rep_init=0.75, rep_tau=0.6, probation=0, reward_tau=0.9, fund_per_epoch=10 ** 18,
-                 committee_size=5, threshold=3, beta=0.7, penalty=0.5, base_port=None, log_dir=None):
+                 committee_size=5, threshold=3, beta=0.7, penalty=0.5, base_port=None, log_dir=None,
+                 remote_clients=True):
         if epoch_len != Z.E:
             raise ValueError(f"--epoch-len must be {Z.E}: the circuits are compiled for E = {Z.E}")
         if abs(beta - Z.BN / Z.BD) > 1e-9 or abs(penalty - Z.PN / Z.PD) > 1e-9:
@@ -94,6 +97,7 @@ class ProcessAnonSystem(AnonSystem):
         self.proj = connect()
         from brownie import accounts
         self.n, self.malicious, self.out_prefix = n_clients, set(malicious), out_prefix
+        self.remote_clients = bool(remote_clients)       # R3: every client runs its C1 part itself
         self.fund_per_epoch = fund_per_epoch
         self.server, self.relayer = accounts[0], accounts[1]
         sc = Z.SCALE
@@ -152,7 +156,7 @@ class ProcessAnonSystem(AnonSystem):
         for p in self.members:
             p.call("init", ledger=self.ledger.address)
         for p in self.client_peers + self.sybil_peers:
-            p.call("init", ledger=self.ledger.address, member_ports=self.member_ports)
+            p.call("init", ledger=self.ledger.address, member_ports=self.member_ports, remote=self.remote_clients)
         self.owner = [(c, p) for c, p in enumerate(self.client_peers)] + [("sybil", p) for p in self.sybil_peers]
         for who, p in self.owner:
             self._enrol(p)
@@ -200,6 +204,8 @@ class ProcessAnonSystem(AnonSystem):
                    client_id=mpc.n + 1 + o, n=mpc.n, k=mpc.k, c=mpc.c, zk=mpc.zk, prime=mpc.prime)
         mpc.feed = self._feed
         mpc.observe = lambda stage, cnt: c2net.call_all(self.members, "observe", stage=stage, count=cnt)
+        if self.remote_clients:                          # R3: each slot's process inputs its own sketch
+            mpc.client_input = self.c1_mpc_input
         self.mpc = mpc
         return mpc
 
@@ -228,19 +234,123 @@ class ProcessAnonSystem(AnonSystem):
         self.gas.setdefault("submitUploads (per upload)", []).append(g // max(1, len(rows)))
         self.view.sync()
         slots = RoundSlots(rnd)
+        from chainfl.anonsystem import round_key_hash
+        slots.sig_pks, slots.box_pks, slots.pub = {}, {}, {}
         for s, (nul, c, r) in enumerate(sorted(rows, key=lambda x: x[0])):
-            ident, box = Identity(r["sig_sk"]), KeyPair(r["box_sk"])
-            from chainfl.anonsystem import round_key_hash
-            if bytes(self.view.upload_info[(rnd, nul)]["uploadHash"]) != round_key_hash(rnd, ident.pk, box.pk,
+            if bytes(self.view.upload_info[(rnd, nul)]["uploadHash"]) != round_key_hash(rnd, r["sig_pk"], r["box_pk"],
                                                                                      r["commits"]):
                 raise RuntimeError(f"round {rnd}: slot {s}'s round keys differ from the chain")
             slots.order.append(c)
             slots.nullifiers.append(nul)
             slots.tiers.append(r["entry"][7])
             slots.links.append(r["entry"][6])
-            slots.ids[s], slots.boxes[s] = ident, box
+            slots.sig_pks[s], slots.box_pks[s] = r["sig_pk"], r["box_pk"]
+            slots.pub[s] = (r["sig_pk"], r["box_pk"], list(r["commits"]))
+            if not self.remote_clients:            # C1's client role simulated here: the keys are given
+                slots.ids[s], slots.boxes[s] = Identity(r["sig_sk"]), KeyPair(r["box_sk"])
             slots.share_commits[s] = list(r["commits"])
         return slots
+
+    # ------------------------------------------------------------------ C2 R3: clients run their C1 part
+    def setup_remote(self, cfg, training=None, global_state=None):
+        """Every client agent gets the round's public parameters (and its training setup: shard
+        indices, model, trainer) and the initial global model."""
+        self._c1cfg = dict(cfg)
+        for c, p in enumerate(self.client_peers):
+            cc = dict(cfg, malicious=c in self.malicious,
+                      training=None if training is None else training[c])
+            p.call("setup_c1", cfg=cc)
+            if global_state is not None:
+                p.call("set_global", state=global_state)
+        for p in self.sybil_peers:
+            p.call("setup_c1", cfg=dict(cfg, malicious=True, training=None))
+
+    def set_c1_attack(self, c1_attack, attack):
+        """Test hook: every malicious client switches its C1 attack."""
+        for c, p in enumerate(self.client_peers):
+            if c in self.malicious:
+                p.call("set_attack", c1_attack=c1_attack, attack=attack)
+
+    def train(self, rnd, local_states=None):
+        """Every client trains (in parallel, in its own process); local_states: the synthetic
+        protocol test hands each client its model instead."""
+        for c, p in enumerate(self.client_peers):
+            p.send("train", rnd=rnd, local_state=None if local_states is None else local_states[c])
+        for p in self.client_peers:
+            p.recv()
+
+    @staticmethod
+    def _log_for(relay, rnd, reader):
+        from chainfl.board import CLOSED_KINDS, OPEN_KINDS
+        view = relay.view(reader)
+        return [(kind, a, k, v, sg) for kind in sorted(OPEN_KINDS | CLOSED_KINDS)
+                for a, k, v, sg in view.signed_entries(kind, rnd)]
+
+    def c1_step(self, rnd, step, relay, slots, only=None, **kw):
+        """One C1 step of every slot (or of `only`), run by each slot's own process with its own
+        view of the relayed board; their signed posts go to the board. The coordinator reaches a
+        slot's process by the order it knows (one machine; in a deployment an anonymous channel
+        per slot). Returns {slot: reply}."""
+        self._cur = (relay, slots)
+        targets = list(range(slots.n)) if only is None else sorted(only)
+        peers = {s: self.client_peers[slots.order[s]] for s in targets}
+        for s in targets:
+            peers[s].send("c1", rnd=rnd, step=step, log=self._log_for(relay, rnd, ("client", s)),
+                          slot_pub=slots.pub, **kw)
+        out = {s: peers[s].recv() for s in targets}
+        for s in targets:
+            for kind, _r, author, key, value, sig in out[s].get("posts", []):
+                relay.post(kind, rnd, author, key, value, sig)
+        return out
+
+    def c1_mpc_input(self, rnd, present):
+        """The MPC's callback: each present slot's process inputs its own sketch."""
+        relay, slots = self._cur
+        self.c1_step(rnd, "mpc_input", relay, slots, only=[s for s, p in enumerate(present) if p and s < slots.n])
+
+    def dump_plain(self, rnd, out_dir, weights, accepted, extra=None):
+        """Evaluation only (linkage attacks, test references): the sketches and class inputs the
+        slots fed the MPC, as a plaintext screening would have seen them; the server itself never
+        has them. Same file layout as sketchSecAgg._dump."""
+        from server.aggregation_alg import secaggField as sf
+        from server.aggregation_alg.sketchSecAgg import sketchSecAggAggregator as A
+        relay, slots = self._cur
+        out = self.c1_step(rnd, "eval_sketch", relay, slots)
+        n, k = self.mpc.n, self.mpc.k
+        w = [1.0] * n if weights is None else [max(float(x), 1e-12) for x in weights]
+        sk = [np.array(out[s]["sketch"] or [0] * k, dtype=np.int64) if s in out else np.zeros(k, dtype=np.int64)
+              for s in range(n)]
+        qs = [out[s]["q"] if s in out else [] for s in range(n)]
+        prof = [A._profile_from_q(q) for q in qs] if all(qs) else None
+        os.makedirs(out_dir, exist_ok=True)
+        np.savez(os.path.join(out_dir, f"round_{rnd:03d}.npz"),
+                 sketches=np.stack([sf.decode_int(v) / w[i] for i, v in enumerate(sk)]),
+                 sketch_ints=np.stack(sk), weights=np.asarray(w, dtype=np.float64),
+                 profiles=np.stack(prof) if prof else np.zeros((0,)), accepted=np.array(accepted, dtype=int),
+                 **(extra or {}))
+
+    def c1_collude(self, rnd, victim, malicious_slots):
+        relay, slots = self._cur
+        out = self.c1_step(rnd, "collude", relay, slots, only=sorted(malicious_slots), victim=victim)
+        return {s: r.get("share") for s, r in out.items()}
+
+    def c1_deliver(self, rnd, sent, keys, honest):
+        """Each slot's process checks the model it was sent against the anchors itself; one that
+        refuses then gets the honest model (any honest party can serve it) and checks that."""
+        relay, slots = self._cur
+        refused = []
+        for s in range(slots.n):
+            self.client_peers[slots.order[s]].send("c1", rnd=rnd, step="model", log=self._log_for(relay, rnd, ("client", s)),
+                                                   slot_pub=slots.pub, state=sent[s], keys=keys)
+        for s in range(slots.n):
+            if not self.client_peers[slots.order[s]].recv()["accepted"]:
+                refused.append(s)
+        for s in refused:
+            r = self.client_peers[slots.order[s]].call("c1", rnd=rnd, step="model", log=self._log_for(relay, rnd, ("client", s)),
+                                                       slot_pub=slots.pub, state=honest, keys=keys)
+            if not r["accepted"]:
+                raise RuntimeError(f"round {rnd}: slot {s} refused the honest global model too")
+        return refused
 
     members_send_beacon = True                           # ChainBoard: members send their own beacon txs
 
@@ -259,6 +369,10 @@ class ProcessAnonSystem(AnonSystem):
         ok = c2net.call_all(self.members, "pin_keys", members=members, server=server, boxes=boxes, addresses=addrs)
         if not all(ok):
             raise RuntimeError("a member refused the keys (not its own, or they differ from the pinned ones)")
+        if self.remote_clients:
+            ok = c2net.call_all(self.client_peers + self.sybil_peers, "pin_keys", members=members, server=server)
+            if not all(ok):
+                raise RuntimeError("a client refused the keys (they differ from the pinned ones)")
 
     def attest(self, m, rnd, what):
         """Member m's own signed attestation of what its observer received (None: it saw nothing)."""

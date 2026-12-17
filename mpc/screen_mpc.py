@@ -55,6 +55,22 @@ def _load_client_lib(root):
     return sys.modules["mpspdz_client"]
 
 
+def connect_slot(lib, root, parties, port, slot):
+    """C2: a data-client connection to the MPC as `slot`, for one round only. The MPC accepts
+    every slot of the round before it reads any input, so connect first, then send."""
+    with _cwd(root):
+        return lib.Client(["localhost"] * parties, port, slot)
+
+
+def send_and_close(cl, vals):
+    cl.send_private_inputs([int(v) for v in vals])
+    for sock in cl.sockets:
+        try:
+            sock.close()
+        except OSError:
+            pass
+
+
 def parse_begin(out, n, k, c, zk, link, parties, p):
     """The MPC's first outputs (as every observer receives them): with zk {"coef": K+C ints,
     "V1": [n], "V2": [n], "in_range": [n]} (mod p); with link also the tag hashes "link" [n] and
@@ -105,6 +121,7 @@ class MPCScreening:
         self.feed = None                 # link: callable(round) -> members input their shares
         self.closed_early = set()        # rounds the coordinator closed in the MPC before screening
         self.observe = None              # link: callable(stage, count) -> [what each member received]
+        self.client_input = None         # link, R3: callable(round, present) -> the slots' processes input
         self.current_round = None
         self.stage = None           # None | "begun" (waiting for pub2) | "decided" (waiting for the accepted set)
         self.observers = int(observers)
@@ -180,7 +197,7 @@ class MPCScreening:
             self._wait_for_parties()
             hosts = ["localhost"] * self.parties
             with _cwd(self.root):
-                self.clients = [lib.Client(hosts, self.port, i) for i in range(self.n)]
+                self.clients = []                   # C2: data clients connect per round (begin)
                 self.coord = lib.Client(hosts, self.port, self.n)
             self._lib = lib
             atexit.register(self.stop)
@@ -274,15 +291,27 @@ class MPCScreening:
         self._send_public([1] + winv + [int(p) for p in self._present])
         if self.link:
             self.feed(self.current_round)       # every member's party inputs its tag/rho shares
-        for i in range(n):
-            if not self._present[i]:
-                continue
-            vals = [int(x) for x in sketches_int[i]]
-            if self.c:
-                vals += [int(x) for x in q_int[i]]
-            if self.zk:
-                vals += [int(m) for m in mus[i]]
-            self.clients[i].send_private_inputs(vals)
+        if self.link and self.client_input is not None:
+            # C2 Phase 4 (R3): each slot's own client process connects and inputs its sketch
+            self.client_input(self.current_round, list(self._present))
+        else:
+            conns = {}
+            if self.link:                           # fresh connections for this round's slots
+                for i in range(n):
+                    if self._present[i]:
+                        conns[i] = connect_slot(self._lib, self.root, self.parties, self.port, i)
+            for i in range(n):
+                if not self._present[i]:
+                    continue
+                vals = [int(x) for x in sketches_int[i]]
+                if self.c:
+                    vals += [int(x) for x in q_int[i]]
+                if self.zk:
+                    vals += [int(m) for m in mus[i]]
+                if self.link:
+                    send_and_close(conns[i], vals)
+                else:
+                    self.clients[i].send_private_inputs(vals)
         self.stage = "begun"
         if not self.zk and not self.link:
             return None

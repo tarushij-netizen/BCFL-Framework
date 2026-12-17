@@ -124,6 +124,46 @@ class Task:
                                     self.trainer, self.train_args, self.test_dataloader, self.keys_dict[client_id])
             self.client_pool.append(new_client)
     
+    def _setup_remote_clients(self, anon):
+        """C2 R3: each client process gets its own data shard (the experiment's split), the
+        model and trainer it trains with, the attacker settings if it is one, the public C1
+        parameters, and the initial global model. Nothing about its training comes back."""
+        import os as _os
+        from mpc.screen_mpc import BN254_R
+        from server.aggregation_alg.similarityAgg import _flatten, _float_keys
+        server = self.server
+        init = self.client_pool[0].get_model_state_dict()
+        keys = _float_keys(init)
+        d = len(_flatten(init, keys))
+        rows = server._zk_rows(keys, init, d)
+        malicious = set(getattr(server, 'malicious', []))
+        training = []
+        for ind, (client_id, _) in enumerate(self.client_list.items()):
+            loader = self.train_dataloader_list[client_id]
+            training.append(dict(
+                dataset=self.global_args.get('dataset'), model=self.global_args.get('model'),
+                class_num=self.global_args.get('class_num'), indices=list(loader.sampler.indices),
+                batch_size=loader.batch_size, client_id=client_id,
+                client=f"{self.client.__module__}.{self.client.__qualname__}",
+                trainer=f"{self.trainer.__module__}.{self.trainer.__qualname__}",
+                train_args=dict(self.train_args), seed=int(self.global_args.get('seed') or 0),
+                malicious=ind in malicious, attack=getattr(server, 'attack', 'none'),
+                attack_scale=getattr(server, 'attack_scale', 5.0),
+                backdoor_target=self.global_args.get('backdoor_target', 0),
+                poison_frac=self.global_args.get('poison_frac', 0.5),
+                dp_clip=getattr(server, 'dp_clip', None), dp_sigma=getattr(server, 'dp_sigma', 0.0),
+                attack_mode=self.global_args.get('attack_mode', 'always'),
+                attack_period=self.global_args.get('attack_period', 5)))
+        cfg = dict(n=len(self.client_pool), d=d, t=server.secagg_threshold, rows=rows, k=server.k, prime=BN254_R,
+                   beacon_n=len(anon.committee), beacon_t=int(anon.ledger.threshold()),
+                   members_t=int(anon.ledger.threshold()), class_check=bool(server.class_check),
+                   tier_w=anon.tier_w, c1_attack=getattr(server, 'c1_attack', 'none'),
+                   attack=getattr(server, 'attack', 'none'), attack_scale=getattr(server, 'attack_scale', 5.0),
+                   seed=int(getattr(server, 'seed', 0)), attack_mode=self.global_args.get('attack_mode', 'always'),
+                   attack_period=self.global_args.get('attack_period', 5),
+                   mpc_root=_os.path.abspath(_os.environ.get("BCFL_MPSPDZ", "")), mpc_port=14000, mpc_parties=5)
+        anon.setup_remote(cfg, training=training, global_state=init)
+
     def _evaluate_global(self, global_model) -> dict:
         """Accuracy/loss of the AGGREGATED global model on the full test set."""
         device = self.train_args.get('device', 'cpu')
@@ -201,6 +241,8 @@ class Task:
             self.server.board = ChainBoard(anon)
             # C2 Phase 4: every beacon dealer is its own member process
             self.server.beacon = anon.beacon(self.server.board)
+            if anon.remote_clients:     # R3: every client trains and runs its C1 part in its own process
+                self._setup_remote_clients(anon)
         n_rejoins = 0
         att_rounds = 0          # rounds in which the attackers attacked
         att_included = 0        # attacker uploads that went into the model while attacking
@@ -223,15 +265,20 @@ class Task:
             SCHEDULE['round'] = i
             t_round = time.perf_counter()
             on = bool(malicious) and getattr(self.server, 'attack', 'none') != 'none' and attack_on(i)
-            for client in self.client_pool:
-                client.train(epoch = i)
-                if client_test:
-                    client.test(epoch = i)
-                client.sign_test(epoch = i)
+            remote = anon is not None and anon.remote_clients
+            if remote:                  # C2 R3: the clients train in their own processes
+                anon.train(i)
+            else:
+                for client in self.client_pool:
+                    client.train(epoch = i)
+                    if client_test:
+                        client.test(epoch = i)
+                    client.sign_test(epoch = i)
             t_train = time.perf_counter() - t_round
             if anon is not None:        # C2: round keys, upload proofs, slots
                 self.server.anon_slots = anon.begin_round(i)
-            self.server.receive_upload(self.client_pool)
+            if not remote:              # R3: no update reaches the server
+                self.server.receive_upload(self.client_pool)
             t_agg0 = time.perf_counter()
             global_model = self.server.aggregate()
             t_agg = time.perf_counter() - t_agg0

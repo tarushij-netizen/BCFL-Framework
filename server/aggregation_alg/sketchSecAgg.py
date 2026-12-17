@@ -329,6 +329,7 @@ class sketchSecAggAggregator(_PoolMixin, ServerAggregator):
         median / collusion comparison is over the present clients only."""
         absent = set(absent)
         ages_before = dict(self._ages)
+        self._last_ages_before = ages_before
         if self.collusion_check:
             for i in range(n):
                 self._ages[i] = self._ages.get(i, 0) + 1
@@ -370,7 +371,7 @@ class sketchSecAggAggregator(_PoolMixin, ServerAggregator):
             self.last_rep_excluded = [i for i in accepted if i not in eligible]
             accepted = eligible
             self.reputation.tick()
-        if self.dump_screening:
+        if self.dump_screening and sketches is not None:   # (C2 R3: the server has no sketches)
             self._dump(sketches, profiles, n, ages_before, accepted, sketch_ints, weights)
         return accepted, sims, ratios
 
@@ -419,7 +420,8 @@ class sketchSecAggAggregator(_PoolMixin, ServerAggregator):
             c = len(profiles[0]) if (self.class_check and profiles[0] is not None) else 0
             self._ensure_mpc(n, c)
         q_ints = getattr(self, "_q_ints", None)
-        if self.mpc.c and q_ints is None:                # outside hardened rounds: profile as q-like ints
+        remote = self.mpc.client_input is not None       # C2 R3: each slot's process inputs its own sketch
+        if self.mpc.c and q_ints is None and not remote:  # outside hardened rounds: profile as q-like ints
             q_ints = [[int(v) for v in sf.encode_int(np.asarray(p) ** 2 * (1 << 24))] for p in profiles]
         present = [i not in absent for i in range(n)]
         zr = getattr(self, "_zk_round", None)
@@ -536,8 +538,14 @@ class sketchSecAggAggregator(_PoolMixin, ServerAggregator):
             self._anon_round_keys()
 
     def _anon_round_keys(self):
-        """C2: this round's client signing keys and box keys, one per slot (bound on chain)."""
+        """C2: this round's client signing keys and box keys, one per slot (bound on chain).
+        R3 (remote clients): only the public keys; each client keeps its private keys."""
         slots = self.anon_slots
+        if getattr(self.anon, "remote_clients", False):
+            self._ids["client"] = {}
+            self.relay.registry.set_round_clients(self.round, dict(slots.sig_pks))
+            self._box_keys = None
+            return
         self._ids["client"] = dict(slots.ids)
         self.relay.registry.set_round_clients(self.round, {s: k.pk for s, k in slots.ids.items()})
         self._box_keys = dict(slots.boxes)
@@ -591,58 +599,13 @@ class sketchSecAggAggregator(_PoolMixin, ServerAggregator):
         return refused
 
     def _attestation_validator(self, rnd, n, qualified):
-        """Holder-side check of the accepted set against the committee's attestations (MPC)."""
-        from chainfl.relay import EquivocationError
-        from secure.signing import canon
-        t = self.beacon.t
+        """Holder-side check of the accepted set against the committee's attestations (MPC):
+        chainfl.c1client.validate_outcome, which C2 R3 clients also run themselves."""
+        from chainfl.c1client import validate_outcome
+        links = self.anon_slots.links if self.anon is not None else None
 
         def validate(j, view):
-            posts = [v for a, k, v in view.entries("round_accepted", rnd) if k == "accepted"]
-            if not posts:
-                raise EquivocationError(("client", j), rnd, "outcome", "no accepted set posted")
-            post = posts[0]
-            bits = post.get("verdicts")
-            if bits is None:
-                return                                  # plaintext screening: server-trusted
-            dig = hashlib.sha256(b"bcfl-verdicts|" + canon(bits)).digest()
-            att = [m for a, (k, m), v in view.entries("verdict_attest", rnd) if k == "verdicts" and a == m and v == dig]
-            if len(set(att)) < t:
-                raise EquivocationError(("client", j), rnd, "outcome",
-                                        f"verdicts attested by {len(set(att))} committee members, need {t}")
-            ok = {i for i in post.get("present", range(n))
-                  if bits[i] and bits[n + i] and not bits[2 * n + i]}
-            zko = post.get("zk")
-            if zko is not None:                         # Phase 5: the binding outputs, attested
-                dz = hashlib.sha256(b"bcfl-zkout|" + canon([zko["coef"], zko["V1"], zko["V2"],
-                                                           zko["in_range"]])).digest()
-                attz = {m for a, (k, m), v in view.entries("verdict_attest", rnd) if k == "zk" and a == m and v == dz}
-                if len(attz) < t:
-                    raise EquivocationError(("client", j), rnd, "outcome",
-                                            f"ZK binding outputs attested by {len(attz)} members, need {t}")
-                zr = self._zk_round
-                for i in post["accepted"]:              # the holder checks each accepted proof itself
-                    key = (rnd, i)
-                    if key not in self._zk_holder_memo:  # (same public data for every holder: computed once here)
-                        self._zk_holder_memo[key] = zr.verify_mpc(i, zko, self.k, reader=("client", j))
-                    if not self._zk_holder_memo[key]:
-                        raise EquivocationError(("client", j), rnd, "outcome",
-                                                f"accepted client {i} has no valid proof")
-            lko = post.get("link")
-            if lko is not None:                         # C2: tag check, attested, against the chain
-                dl = hashlib.sha256(b"bcfl-link|" + canon(lko)).digest()
-                attl = {m for a, (k, m), v in view.entries("verdict_attest", rnd) if k == "link" and a == m and v == dl}
-                if len(attl) < t:
-                    raise EquivocationError(("client", j), rnd, "outcome",
-                                            f"MPC link outputs attested by {len(attl)} members, need {t}")
-                links = self.anon_slots.links           # public: each slot's linkCommit on chain
-                bad = [i for i in post["accepted"] if int(lko[i]) != int(links[i])]
-                if bad:
-                    raise EquivocationError(("client", j), rnd, "outcome",
-                                            f"accepted slots {bad} gave the MPC a tag their upload proof does not bind")
-            if not set(post["accepted"]) <= ok:
-                raise EquivocationError(("client", j), rnd, "outcome",
-                                        f"accepted set has clients the screening rejected: "
-                                        f"{sorted(set(post['accepted']) - ok)}")
+            validate_outcome(j, view, rnd, n, self.beacon.t, self._zk_round, self.k, links, self._zk_holder_memo)
         return validate
 
     def _try_recover(self, frnd, v, uploads, malicious):
@@ -707,6 +670,8 @@ class sketchSecAggAggregator(_PoolMixin, ServerAggregator):
     def deliver_global(self, agg, n):
         if self.anon is None:
             return self._deliver_global(agg, n)
+        if getattr(self.anon, "remote_clients", False):
+            return self._deliver_global_remote(agg, n)
         order = self.anon_slots.order                # C2: the round ran on slots
         saved = getattr(self, "malicious", [])
         self.malicious = [s for s, c in enumerate(order) if c in set(saved)]
@@ -719,6 +684,30 @@ class sketchSecAggAggregator(_PoolMixin, ServerAggregator):
             res[c] = out[s]
         self.last_model_alarms = sorted(order[s] for s in self.last_model_alarms)
         return res
+
+    def _deliver_global_remote(self, agg, n):
+        """C2 R3: every slot's process checks the model it receives itself (chainfl.c1client.model_ok)."""
+        self.last_model_alarms = []
+        rnd = self.round - 1
+        if self.relay is None or rnd in self._aborted:
+            return [agg] * n                    # stopped round: everyone keeps the previous model
+        slots = self.anon_slots
+        keys = getattr(self, "_model_keys", None) or list(agg.keys())
+        sent = [agg] * slots.n
+        if self.server_attack == "wrong_model":
+            mal = {s_ for s_, c in enumerate(slots.order) if c in set(getattr(self, "malicious", []))}
+            v = next((s_ for s_ in range(slots.n) if s_ not in mal), None)
+            if v is not None:
+                bad = OrderedDict((k, v_.clone() if hasattr(v_, "clone") else np.array(v_, copy=True))
+                                  for k, v_ in agg.items())
+                bad[keys[0]] = bad[keys[0]] + 0.5
+                sent[v] = bad
+        refused = self.anon.c1_deliver(rnd, sent, keys, agg)
+        self.last_model_alarms = sorted(slots.order[s] for s in refused)
+        if self.last_model_alarms:
+            print(f"[sketchSecAgg] round {rnd}: clients {self.last_model_alarms} received a global model "
+                  f"that does not match the anchored hash and refused it")
+        return [agg] * n
 
     def _deliver_global(self, agg, n):
         """Phase 4: the server sends each client the global model; each client checks it against
@@ -749,25 +738,9 @@ class sketchSecAggAggregator(_PoolMixin, ServerAggregator):
         return out
 
     def _client_accepts_model(self, i, rnd, model, keys):
-        from chainfl.relay import EquivocationError
-        from secure.signing import canon
-        view = self.relay.view(("client", i))
-        try:
-            view.check(rnd, "final")
-        except EquivocationError:
-            return False
-        posts = [v for a, k, v in view.entries("aggregate", rnd) if k == "aggregate"]
-        if len(posts) != 1 or posts[0]["model"] != self.model_hash(model, keys):
-            return False
-        post = posts[0]
-        if post.get("updated") and post.get("total") is not None:      # public sum check (MPC)
-            dig = hashlib.sha256(b"bcfl-total|" + canon(post["total"])).digest()
-            att = {m for a, (k, m), v in view.entries("total_attest", rnd) if k == "total" and a == m and v == dig}
-            h, s = self._round_hs
-            if len(att) < self.beacon.t or not sf.sum_check_total(np.array(post["sum"], dtype=np.int64), post["total"],
-                                                                   h, s, self.k):
-                return False
-        return True
+        from chainfl.c1client import model_ok
+        return model_ok(self.relay.view(("client", i)), rnd, self.model_hash(model, keys), self._round_hs,
+                        self.k, self.beacon.t)
 
     def _ensure_board(self):
         if self.board is None:
@@ -779,6 +752,8 @@ class sketchSecAggAggregator(_PoolMixin, ServerAggregator):
 
     def _aggregate_alg(self, raw_client_model_or_grad_list=None):
         models = raw_client_model_or_grad_list or self.model_pool
+        if not models and self.anon is not None and getattr(self.anon, "remote_clients", False):
+            models = [self.reference_model] * self.anon_slots.n    # C2 R3: no update reaches the server
         n = len(models)
         if self.reference_model is None:
             raise RuntimeError("set_global_model() must be called before round 0")
@@ -802,14 +777,20 @@ class sketchSecAggAggregator(_PoolMixin, ServerAggregator):
                     raise RuntimeError(f"round {self.round}: no C2 round slots (AnonSystem.begin_round)")
                 if slots.n != n:
                     raise RuntimeError(f"round {self.round}: {slots.n} uploads for {n} clients")
-                models = [models[c] for c in slots.order]
+                if not getattr(self.anon, "remote_clients", False):
+                    models = [models[c] for c in slots.order]
                 weights = self.anon.weights(slots)
                 self._tiers = list(slots.tiers)
                 self.malicious = [sl for sl, c in enumerate(slots.order) if c in set(saved_mal)]
             try:
-                profiles = [self._profile(m, w_key, b_key, n_cls) if self.class_check else None for m in models]
-                mean_update, accepted, sims, ratios = self._hardened_round(models, keys, ref, d, n, weights,
-                                                                            profiles, (h, s))
+                if self.anon is not None and getattr(self.anon, "remote_clients", False):
+                    # C2 R3: the clients run their part themselves; the server gets no update
+                    mean_update, accepted, sims, ratios = self._hardened_round_remote(keys, ref, d, n, weights)
+                    models = [self.reference_model]
+                else:
+                    profiles = [self._profile(m, w_key, b_key, n_cls) if self.class_check else None for m in models]
+                    mean_update, accepted, sims, ratios = self._hardened_round(models, keys, ref, d, n, weights,
+                                                                                profiles, (h, s))
                 agg = self._finish_round(mean_update, accepted, sims, ratios, models, keys, ref, n, None)
                 self._post_aggregate(agg, keys, mean_update is not None)
             finally:
@@ -1241,6 +1222,252 @@ class sketchSecAggAggregator(_PoolMixin, ServerAggregator):
                     f"(n={n}, d={d}, threshold {frnd.t}, vss {self.secagg_vss}, left out {absent}, "
                     f"beacon seed {seed.hex()[:16]}..., sum check {self.last_sum_check})")
         return mean, accepted, sims, ratios
+
+    # ===================================================================== C2 R3: remote clients
+    def _hardened_round_remote(self, keys, ref, d, n, weights):
+        """The hardened round when every client runs its own part in its own process
+        (chainfl/c1client.py through ProcessAnonSystem.c1_step). The server here never sees an
+        update, a mask secret, a ZK opening or a client key: it gets the masked uploads, the
+        clients' signed posts and the MPC's public outputs, and does only the server's steps
+        (anchors, qualified set and pair liars from the board, proof checks, the accepted set,
+        unmasking the sum, the sum check). Same order and same checks as _hardened_round."""
+        from .secaggVSS import VSSSecAggRound, qualified_clients
+        from .zkSecAgg import ZKRound, pair_liars
+        t0 = time.perf_counter()
+        self._ensure_board()
+        self._ensure_phase4(n)
+        if self.relay is None or not self.secagg_vss or not self.secagg_zk:
+            raise ValueError("remote clients (C2 R3) need the relayed board, VSS and ZK (hardened defaults)")
+        rnd = self.round
+        anon, slots = self.anon, self.anon_slots
+        self.last_alarms, self.last_privacy_breach = [], None
+        self.last_checks_accepted = []
+        self.last_link_rejected = []
+        self._member_fault = []
+        self._link_outs = None
+        self._zk_outs, self._zk_round = None, None
+        board = self.relay
+        t = self.secagg_threshold or sf.malicious_threshold(n)
+        self._install_server_attack(rnd, n)
+        self.beacon.run_open_phase(rnd)
+        for step in ("deal", "complain", "answer"):     # every client deals and checks in its process
+            anon.c1_step(rnd, step, board, slots)
+        qualified = qualified_clients(board, rnd, n, t)
+        frnd = VSSSecAggRound(n, d, board, rnd, t, {}, None, None, slots.box_pks)   # the server's copy: no secrets
+        frnd.qualified = qualified
+        self.relay.anchor_phase(rnd, "setup")
+        absent = [i for i in range(n) if i not in qualified]
+        self.last_vss_rejected = absent
+        self.vss_rejections += len(absent)
+        rows = self._zk_rows(keys, self.reference_model, d)
+        n_cls = len(rows) if self.class_check else 0
+        self._ensure_mpc(n, n_cls)
+        self.last_zk_rejected, self.last_zk_late, self._zk_invalid, self._zk_hook = [], [], set(), None
+        zr = ZKRound(n, d, rows, board, rnd, frnd, None, self.mpc.prime, {})
+        up = anon.c1_step(rnd, "upload", board, slots, only=qualified)
+        alarms = [r["alarm"] for r in up.values() if r.get("alarm")]
+        if alarms and self.server_checks:
+            return self._abort_round(rnd, alarms, t0, "clients' views of the setup differ from the anchor")
+        uploads = {i: np.array(r["upload"], dtype=object) for i, r in up.items() if "upload" in r}
+
+        def absent_hash(i):
+            return hashlib.sha256(b"bcfl-absent|" + int(rnd).to_bytes(8, "big") + int(i).to_bytes(4, "big")).digest()
+        hashes = [up[i]["hash"] if i in uploads else absent_hash(i) for i in range(n)]
+        sigs = [up[i]["sig"] if i in uploads else None for i in range(n)]
+        board.commit_uploads(rnd, hashes, sigs)
+        self.relay.anchor_phase(rnd, "uploads")
+        try:
+            seed = self.beacon.run_closed_phase(rnd)
+        except RuntimeError as e:
+            if self.beacon.alarms:
+                alarms, self.beacon.alarms = self.beacon.alarms, []
+                return self._abort_round(rnd, [a for _, a in alarms], t0, f"committee refused to reveal ({e})")
+            raise
+        h, s = sf.sketch_params_from_seed(seed, d, self.k)
+        self.last_sketch_seed, self.last_d = seed, d
+        zr.set_round_params(seed, (h, s))
+        tz = time.perf_counter()
+        com = zr.commits()
+        mismatch = any(com.get(a_) is not None and com.get(b_) is not None and
+                       com[a_]["Cp"].get(b_) != com[b_]["Cp"].get(a_)
+                       for a_ in qualified for b_ in qualified if a_ < b_)
+        if mismatch:                                    # the clients of a disputed pair reveal (DLEQ)
+            anon.c1_step(rnd, "dispute", board, slots, only=sorted(uploads))
+        zk_out = set(pair_liars(board, rnd, qualified, d))
+        for i in zk_out:
+            zr.liars.setdefault(i, "pair commitment is wrong")
+        present = [i for i in qualified if i not in zk_out and i in uploads]
+        self._q_ints = None
+        self._remote_present = set(present)
+        self._zk_hook = lambda outs, zr=zr, present=present: self._zk_hook_remote(zr, outs, present, rnd)
+        self.last_zk_seconds = time.perf_counter() - tz
+        self._zk_round = zr
+        accepted, sims, ratios = self._decide(None, None, n, [None] * n, weights,
+                                              absent=set(absent) | zk_out | (set(qualified) - set(uploads)))
+        if self.dump_screening:                         # evaluation only: the slots' own sketches
+            ab = getattr(self, "_last_ages_before", {})
+            self.anon.dump_plain(rnd, self.dump_screening, weights, accepted, extra=dict(
+                ages=np.array([ab.get(i, 0) for i in range(n)]),
+                screen_rej=np.array(self.last_screen_rejected, dtype=int),
+                class_rej=np.array(self.last_head_rejected, dtype=int),
+                coll_rej=np.array(self.last_collusion_rejected, dtype=int)))
+        if self._member_fault:
+            p, i = self._member_fault[0]
+            return self._abort_round(rnd, [f"member {p + 1} input a tag share of slot {i} that differs from "
+                                           f"the one the client committed to"], t0,
+                                     "a committee member changed a client's tag share")
+        self.last_zk_rejected = sorted(zk_out | self._zk_invalid)
+        self.zk_rejections += len(self.last_zk_rejected)
+        self.last_update_hashes = hashes
+        self.last_sum_check = None
+        self.last_bad_reveals = []
+        from secure.signing import canon
+        bits = self._verdict_bits
+        post = {"accepted": sorted(accepted), "present": sorted(qualified),
+                "verdicts": None if bits is None else [int(b) for b in bits]}
+        if self._zk_outs is not None:
+            post["zk"] = self._zk_outs
+        if self._link_outs is not None:
+            post["link"] = self._link_outs
+        if bits is not None:
+            for o, m in enumerate(self.beacon.members):
+                seen = [int(x) for x in self.mpc.last_observed[o]]
+                self._attest("verdicts", rnd, m, hashlib.sha256(b"bcfl-verdicts|" + canon(seen)).digest())
+        if self.server_attack == "fake_accept":
+            rej = [i for i in qualified if i not in accepted]
+            if rej:
+                post["accepted"] = sorted(accepted + rej[:1])
+                accepted = post["accepted"]
+        self._server_post("round_accepted", rnd, "accepted", post)
+        anchor_view, victim = "server", None
+        if self.server_attack == "split_accepted":
+            victim = self._victim(n, among=accepted)
+            if victim is not None:
+                other = dict(post, accepted=[i for i in post["accepted"] if i != victim])
+                self._server_post("round_accepted", rnd, "accepted", other)
+                mal = set(getattr(self, "malicious", []))
+                honest = [j for j in range(n) if j not in mal and j != victim]
+                group_b = honest[len(honest) // 2:]
+                for j in range(n):
+                    self.relay.show_version(("client", j), "round_accepted", rnd, 1 if j in group_b else 0)
+                anchor_view = ("client", honest[0])
+        self.relay.anchor_phase(rnd, "outcome", as_seen_by=anchor_view)
+        self.anon_public = {"rnd": rnd, "board": self.relay.base, "rows": rows, "d": d, "secagg_t": t,
+                            "beacon_n": len(self.beacon.members), "beacon_t": self.beacon.t}
+        mean = None
+        if accepted:
+            try:
+                rv = anon.c1_step(rnd, "reveal", board, slots, only=qualified, links=list(slots.links))
+                alarms = [r["alarm"] for r in rv.values() if r.get("alarm")]
+                if self.server_attack == "split_accepted" and victim is not None:
+                    rec = self._try_recover_remote(frnd, victim, uploads, slots)
+                    self.last_privacy_breach = rec is not None
+                    self.privacy_breaches += int(self.last_privacy_breach)
+                if alarms and self.server_checks:
+                    return self._abort_round(rnd, alarms, t0, "holders refused to reveal")
+                late = self._zk_late_check(zr, frnd, uploads, accepted, qualified)
+                if late:
+                    self._server_post("zk_liar", rnd, "liars", {"liars": late,
+                                      "why": {str(i): zr.liars.get(i, "") for i in late},
+                                      "uploads": {str(i): [int(v) for v in uploads[i]] for i in late}})
+                    lv = anon.c1_step(rnd, "liars", board, slots, only=qualified)
+                    confirmed = sorted({i for r in lv.values() for i in r.get("confirmed", [])})
+                    accepted = [i for i in accepted if i not in late]
+                    self.last_zk_late = late
+                    self.zk_rejections += len(late)
+                    print(f"[sketchSecAgg] round {rnd}: clients {late} were accepted but their upload does not "
+                          f"match what they proved ({[zr.liars[i] for i in late]}); holders confirmed {confirmed}; "
+                          f"removed from the aggregate")
+                if not accepted:
+                    raise RuntimeError("no client left after removing proven liars")
+                sum_int = frnd.server_unmask_sum_int(uploads, accepted, liars=late)
+                self.last_bad_reveals = sorted(frnd.bad_reveals)
+            except RuntimeError as e:
+                self.unmask_failures += 1
+                self.last_sum_check = False
+                self.sum_check_failures += 1
+                print(f"[sketchSecAgg] round {rnd}: UNMASKING FAILED ({e}); round discarded")
+                sum_int = None
+            if sum_int is not None:
+                self._last_sum_int = sum_int
+                total = self.mpc.sum_accepted(accepted)
+                self._attest_total = total
+                for o, m in enumerate(self.beacon.members):
+                    seen = [int(x) for x in self.mpc.last_observed_total[o]]
+                    self._attest("total", rnd, m, hashlib.sha256(b"bcfl-total|" + canon(seen)).digest())
+                self.last_sum_check = sf.sum_check_total(sum_int, total, h, s, self.k)
+                self.last_mpc_seconds = self.mpc.last_seconds
+                if self.last_sum_check:
+                    denom = len(accepted) if weights is None else sum(weights[i] for i in accepted)
+                    self._last_denom = denom
+                    mean = sf.decode_int(sum_int) / denom
+                else:
+                    self.sum_check_failures += 1
+                    print(f"[sketchSecAgg] round {rnd}: SUM CHECK FAILED; round discarded, previous global model kept")
+            board.post("round_outcome", rnd, "server", "sum_check", bool(self.last_sum_check),
+                       self._ids["server"].sign_post("round_outcome", rnd, "server", "sum_check",
+                                                     bool(self.last_sum_check)))
+        self._round_hs = (h, s)
+        self.mpc.finish_round()
+        if self.last_bad_reveals:
+            print(f"[sketchSecAgg] round {rnd}: holders {self.last_bad_reveals} returned shares that fail "
+                  f"the VSS check; their shares were not used")
+        self.last_secagg_seconds = time.perf_counter() - t0
+        return mean, accepted, sims, ratios
+
+    def _zk_hook_remote(self, zr, outs, present, rnd):
+        """Between the MPC's inputs and its screening: the members attest the binding outputs,
+        each present client checks the attestations and posts its proof from its own process,
+        and the proofs are checked here (and by every member, R1)."""
+        from secure.signing import canon
+        n = self.mpc.n
+        self._zk_outs = {"coef": [int(c) for c in outs["coef"]], "V1": [int(v) for v in outs["V1"]],
+                         "V2": [int(v) for v in outs["V2"]], "in_range": [bool(b) for b in outs["in_range"]]}
+        for o, m in enumerate(self.beacon.members):
+            seen = self.mpc.last_observed_zk[o]
+            dig = hashlib.sha256(b"bcfl-zkout|" + canon([seen["coef"], seen["V1"], seen["V2"],
+                                                        [bool(b) for b in seen["in_range"]]])).digest()
+            self._attest("zk", rnd, m, dig)
+        self.anon.c1_step(rnd, "prove", self.relay, self.anon_slots, only=present, outs=self._zk_outs)
+        valid = [False] * n
+        self._zk_verified = {}
+        for i in present:
+            ok = zr.verify_mpc(i, self._zk_outs, self.k)
+            self._zk_verified[i] = ok
+            valid[i] = ok
+            if not ok:
+                zr.liars.setdefault(i, "proof does not verify")
+        self._zk_invalid = {i for i in present if not valid[i]}
+        return valid
+
+    def _try_recover_remote(self, frnd, v, uploads, slots):
+        """split_accepted with remote clients: the colluding attacker slots hand the server their
+        shares of the victim; with the honest holders' reveals, can it unmask the victim?"""
+        from secure import vss as _vss
+        from secure import ristretto as _rt
+        from .secaggVSS import deals_on_board, pair_key
+        board = self.relay
+        deals = deals_on_board(board, frnd.rnd)
+        shares = {"b": {}, "sk": {}}
+        for a, (j, kind, i), y in board.entries("secagg_reveal", frnd.rnd):
+            if i == v and a == j:
+                shares[kind][j + 1] = y
+        for j, sh in self.anon.c1_collude(frnd.rnd, v, set(getattr(self, "malicious", []))).items():
+            if sh is not None:
+                shares["sk"][j + 1], shares["b"][j + 1] = sh
+        if len(shares["b"]) < frnd.t or len(shares["sk"]) < frnd.t:
+            return None
+        b = _vss.reconstruct(dict(list(shares["b"].items())[:frnd.t]))
+        skv = _vss.reconstruct(dict(list(shares["sk"].items())[:frnd.t]))
+        if _rt.g_mul(skv) != deals[v]["pk"]:
+            return None
+        y = (uploads[v] - sf.prg_field(_rt.scalar_bytes(b), frnd.d, b"self")) % sf.L
+        for j in frnd.qualified:
+            if j == v:
+                continue
+            p = sf.prg_field(pair_key(skv, deals[v]["pk"], deals[j]["pk"]), frnd.d, b"pair")
+            y = (y - p) % sf.L if j > v else (y + p) % sf.L
+        return sf.from_field(y)
 
     def _finish_round(self, mean_update, accepted, sims, ratios, models, keys, ref, n, _unused):
         if self.reputation is not None:
