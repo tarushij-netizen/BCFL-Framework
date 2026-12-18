@@ -17,6 +17,9 @@ committee MPC). Every run: FashionMNIST, 10 clients, 30 rounds (6 epochs), --onc
                             colluding stealthy backdoor (20% of each batch poisoned), with and
                             without the collusion check (tag linking inside the MPC)
   bench     proving time of each circuit, one proof at a time (BCFL_BENCH=5 test_c2_p1.py)
+  tune      the reputation threshold tauAgg: non-IID signflip / labelflip / stealth_col x
+            tauAgg 0.60 and 0.45 x seeds 1-3 (only with --only tune; summarize_tune.py). Both values
+            run on the same code, so the difference is the threshold alone.
 
 Every --onchain run also writes its adversary view (--c2-dump .._view) and its screening inputs
 (--dump-screening .._sketch) for the linkage attacks (c2_linkage.py). Results go to
@@ -27,6 +30,7 @@ one at a time (each starts 13 processes and the 5-party MPC on fixed ports).
     python c2_eval.py --list                    # what is done / still to do
     python c2_eval.py --smoke                   # 9 configurations, 5 rounds, seed 1 (~1.5 h)
     python c2_eval.py --only main --match noniid
+    python c2_eval.py --only tune                # tauAgg 0.60 vs 0.45 (18 runs); summarize_tune.py
     python c2_eval.py                           # everything (~35 h on a laptop)
     python summarize_c2.py                      # tables: results/c2eval/summary.md
 """
@@ -42,6 +46,7 @@ SEEDS = [1, 2, 3]
 FULL = ["--aggregator", "repsketch", "--sketch-dim", "64", "--class-check", "--collusion-check",
         "--secagg", "hardened", "--screening", "mpc", "--onchain"]
 NONIID = ["--non-iid", "--alpha", "0.5"]
+TAUS = [0.60, 0.45]                             # tune block: tauAgg
 
 
 def attack_args(atk):
@@ -66,6 +71,11 @@ def jobs(rounds=30, seeds=SEEDS):
     for (name, args), seed in itertools.product(c2.items(), seeds):
         out.append(dict(block="c2attack", name=f"noniid_{name}_s{seed}", rounds=rounds,
                         args=args + NONIID + ["--seed", str(seed)]))
+    tune = {"signflip": FULL + attack_args("signflip"), "labelflip": FULL + attack_args("labelflip"),
+            "stealth_col": c2["stealth_col"]}
+    for (name, args), tau, seed in itertools.product(tune.items(), TAUS, seeds):
+        out.append(dict(block="tune", name=f"noniid_{name}_tau{int(round(tau * 100)):03d}_s{seed}", rounds=rounds,
+                        args=args + NONIID + ["--rep-tau", f"{tau:.2f}", "--seed", str(seed)]))
     return out
 
 
@@ -104,7 +114,7 @@ def bench(n=5):
 def main():
     global OUT
     ap = argparse.ArgumentParser()
-    ap.add_argument("--only", choices=["main", "c2attack", "bench"], action="append")
+    ap.add_argument("--only", choices=["main", "c2attack", "bench", "tune"], action="append")
     ap.add_argument("--match", action="append", help="only runs whose name contains this (repeatable)")
     ap.add_argument("--list", action="store_true")
     ap.add_argument("--smoke", action="store_true", help="9 configurations, 5 rounds, seed 1")
@@ -116,6 +126,8 @@ def main():
                 or j["name"].startswith(("iid_none", "noniid_backdoor"))]
     if a.only:
         todo = [j for j in todo if j["block"] in a.only]
+    else:
+        todo = [j for j in todo if j["block"] != "tune"]
     if a.match:
         todo = [j for j in todo if any(m in j["name"] for m in a.match)]
     if a.list:
