@@ -885,10 +885,14 @@ class sketchSecAggAggregator(_PoolMixin, ServerAggregator):
         shared another tag than the one bound to its secret, and the slot is not valid."""
         sl = self.anon_slots
         h = outs["link"]
+        # Step 0: a slot whose client left a member's share complaint unanswered is the client's
+        # fault (dropped), not that member's
+        dropped = self.anon.share_faulted(self.round, sl.nullifiers) if hasattr(self.anon, "share_faulted") else set()
+        self.last_share_dropped = sorted(dropped)
         self._member_fault = [(p, i) for p, cms in enumerate(outs["cm"]) for i in range(len(h))
-                              if present[i] and sl.share_commits.get(i) is not None
+                              if present[i] and i not in dropped and sl.share_commits.get(i) is not None
                               and int(cms[i]) != int(sl.share_commits[i][p])]
-        ok = [bool(present[i]) and int(h[i]) == int(sl.links[i]) for i in range(len(h))]
+        ok = [bool(present[i]) and i not in dropped and int(h[i]) == int(sl.links[i]) for i in range(len(h))]
         self.last_link_rejected = [i for i in range(len(h)) if present[i] and not ok[i]]
         self._link_outs = [int(x) for x in h]
         if self.relay is not None:

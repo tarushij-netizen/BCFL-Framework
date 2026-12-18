@@ -33,13 +33,9 @@ sys.path.insert(0, os.path.dirname(_HERE))
 
 from chainfl import c2net                                # noqa: E402
 from chainfl import zkstate as Z                         # noqa: E402
-from secure.poseidon import P, poseidon                  # noqa: E402
-
-T_SHARE = 11          # Poseidon domain of a share commitment: P(11, tag share, rho share, salt)
-
-
-def share_commit(t, r, s):
-    return poseidon(T_SHARE, t, r, s)
+from chainfl import sharecheck as SC                     # noqa: E402
+from chainfl.sharecheck import T_SHARE, share_commit     # noqa: E402,F401
+from secure.poseidon import P                            # noqa: E402
 
 
 def additive_shares(x, n):
@@ -159,16 +155,41 @@ class ClientAgent(_Agent):
         a, b, c = self._prove("upload", inp)
         entry = (a, b, c, inp["stateRoot"], inp["nullifier"], kh, inp["linkCommit"], inp["tier"])
         self.rkeys = getattr(self, "rkeys", {})
-        self.rkeys[rnd] = {"ident": ident, "box": box, "nullifier": int(inp["nullifier"]), "tier": int(inp["tier"])}
+        self.rkeys[rnd] = {"ident": ident, "box": box, "nullifier": int(inp["nullifier"]), "tier": int(inp["tier"]),
+                           "shares": (tsh, rsh, salts, cms)}
         self.rkeys = {r: v for r, v in self.rkeys.items() if r >= rnd - 1}
+        cheat = self.cheat.get(rnd)
         for p, port in enumerate(self.member_ports):   # each member gets its own share, directly
+            t_p = tsh[p]
+            if p == 1 and cheat in ("bad_share", "bad_share_silent"):   # test: member 2 gets a share
+                t_p = (t_p + 1) % P                                     # that does not open its commitment
+            if p == 1 and cheat == "no_share":
+                continue
             conn = c2net.connect(port)
-            conn.send({"rnd": rnd, "nullifier": inp["nullifier"], "tag": tsh[p], "rho": rsh[p], "salt": salts[p],
+            conn.send({"rnd": rnd, "nullifier": inp["nullifier"], "tag": t_p, "rho": rsh[p], "salt": salts[p],
                        "commits": cms, "sig_pk": ident.pk, "box_pk": box.pk})
             conn.close()
         out = {"entry": entry, "sig_pk": ident.pk, "box_pk": box.pk, "commits": cms, "ms": self.last_ms}
         if not getattr(self, "remote", False):         # C1's client role still simulated by the coordinator
             out.update(sig_sk=ident.private_bytes(), box_sk=box.private_bytes())
+        return out
+
+    def op_share_answers(self, rnd):
+        """Step 0: the answers to the members' complaints about this client's upload of round rnd
+        -- the complained share, opened -- as transactions for the relayer (the client's own
+        account would link the upload to its registration)."""
+        rk = getattr(self, "rkeys", {}).get(rnd)
+        if rk is None or self.cheat.get(rnd) == "bad_share_silent":
+            return []
+        self.view.sync()
+        nul = rk["nullifier"]
+        tsh, rsh, salts, cms = rk["shares"]
+        committee = SC.committee_addresses(self.ledger)
+        out = []
+        for addr in self.view.share_complaints.get((rnd, nul), []):
+            q = [a.lower() for a in committee].index(str(addr).lower())
+            data = SC.encode_answer(tsh[q], rsh[q], salts[q], rk["ident"].pk, rk["box"].pk, cms)
+            out.append({"fn": "answerShareComplaint", "args": [rnd, nul, str(addr), data]})
         return out
 
     # ------------------------------------------------------------ C2 R3: training and the C1 client role
@@ -379,7 +400,7 @@ class MemberAgent(_Agent):
         self.index = index                   # 1..n
         self._chain()
         self.acct = self._new_account()
-        self.inbox = {}                      # (round, nullifier) -> share message
+        self.inbox = {}                      # (round, nullifier) -> [share messages] (anyone can send one)
         self.lock = threading.Lock()
         self.party = self.obs = None
         self.rounds = {}                     # round -> what this member input and observed
@@ -402,8 +423,12 @@ class MemberAgent(_Agent):
                 conn.close()
             except Exception:
                 continue
+            try:
+                key = (int(msg["rnd"]), int(msg["nullifier"]))
+            except (KeyError, TypeError, ValueError):
+                continue
             with self.lock:
-                self.inbox[(int(msg["rnd"]), int(msg["nullifier"]))] = msg
+                self.inbox.setdefault(key, []).append(msg)
 
     def op_hello(self):
         return {"address": self.acct.address, "sign_pk": self.sign.pk, "box_pk": self.box.pk}
@@ -415,6 +440,72 @@ class MemberAgent(_Agent):
     def op_corrupt(self, rnd):
         self.corrupt.add(int(rnd))
         return True
+
+    def op_share_fault(self, rnd, kind):
+        """Test hook (Step 0): 'false_complaint' complains about slot 0's good share;
+        'no_check' posts no share check this round."""
+        self.share_test = getattr(self, "share_test", {})
+        self.share_test[int(rnd)] = kind
+        return True
+
+    # ------------------------------------------------------------ Step 0: share check
+    def _pick(self, rnd, nul):
+        """(message, opens) for upload nul: a received message whose round keys and commitments
+        match what the upload proof bound on chain, preferring one whose share opens this member's
+        commitment; (None, False) if none matches."""
+        from chainfl.anonsystem import round_key_hash
+        kh = bytes(self.view.upload_info[(rnd, nul)]["uploadHash"])
+        with self.lock:
+            msgs = list(self.inbox.get((rnd, nul), []))
+        good = []
+        for m in msgs:
+            try:
+                if round_key_hash(rnd, m["sig_pk"], m["box_pk"], m["commits"]) == kh:
+                    good.append(m)
+            except Exception:
+                continue
+        for m in good:
+            if SC.msg_opens(m, self.index - 1):
+                return m, True
+        return (good[0], False) if good else (None, False)
+
+    def op_check_shares(self, rnd, wait=10, slot_pub=None):
+        """Before the round closes: check that every upload's share opens this member's
+        commitment, and post the share check naming the ones that do not (or never came).
+        slot_pub: the round's public slot keys [(nullifier, sig_pk, box_pk, commits)] as the
+        coordinator relays them; kept only where they give the upload's round-key hash (a member
+        that got no share message still needs the slot's signing key to read the board)."""
+        from chainfl.anonsystem import round_key_hash
+        self.view.sync()
+        nuls = sorted(self.view.uploads.get(rnd, []))
+        self.pub_keys = {k: v for k, v in getattr(self, "pub_keys", {}).items() if k[0] >= rnd - 1}
+        for nul, spk, bpk, cms in slot_pub or []:
+            info = self.view.upload_info.get((rnd, int(nul)))
+            if info is not None and round_key_hash(rnd, spk, bpk, cms) == bytes(info["uploadHash"]):
+                self.pub_keys[(rnd, int(nul))] = (spk, bpk, list(cms))
+        deadline = time.time() + wait
+        bad = []
+        for nul in nuls:
+            while True:
+                m, ok = self._pick(rnd, nul)
+                if ok or time.time() > deadline:
+                    break
+                time.sleep(0.05)
+            if not ok:
+                bad.append(nul)
+        test = getattr(self, "share_test", {}).get(int(rnd))
+        if test == "no_check":
+            return {"complaints": None, "gas": 0}
+        if test == "false_complaint" and nuls and nuls[0] not in bad:
+            bad.append(nuls[0])
+        gas = self._btx("postShareCheck", rnd, bad)
+        return {"complaints": bad, "gas": gas}
+
+    def _resolve(self, rnd):
+        self.view.sync()
+        if not hasattr(self, "_committee"):
+            self._committee = SC.committee_addresses(self.ledger)
+        return SC.resolve(self.view, rnd, self._committee)
 
     # ------------------------------------------------------------ MPC
     def op_start_party(self, argv, cwd, log):
@@ -440,27 +531,35 @@ class MemberAgent(_Agent):
         n = self.mcfg["n"]
         tags, rhos, salts, commits = [0] * n, [0] * n, [0] * n, [None] * n
         sig_pks = {}
+        faulted, answers = self._resolve(rnd)
+        me = self.index - 1
         deadline = time.time() + 30
         for s, nul in enumerate(nuls):
             while True:
-                with self.lock:
-                    msg = self.inbox.pop((rnd, nul), None)
-                if msg is not None or time.time() > deadline:
+                msg, ok = self._pick(rnd, nul)
+                if ok or time.time() > deadline:
                     break
                 time.sleep(0.05)
-            if msg is None:
-                continue
-            kh = round_key_hash(rnd, msg["sig_pk"], msg["box_pk"], msg["commits"])
-            if bytes(self.view.upload_info[(rnd, nul)]["uploadHash"]) != kh:
-                continue                              # not what the client's proof bound: ignored
-            tags[s], rhos[s], salts[s], commits[s] = int(msg["tag"]), int(msg["rho"]), int(msg["salt"]), msg["commits"]
-            sig_pks[s] = msg["sig_pk"]
+            pub = self._slot_pub(rnd, nul)
+            with self.lock:
+                self.inbox.pop((rnd, nul), None)
+            if pub is not None:
+                sig_pks[s] = pub[0]
+            if msg is None and (nul, me) not in answers:
+                continue                              # nothing that the client's proof bound: zeros
+            if (nul, me) in answers:                  # complained and answered: the published share
+                tags[s], rhos[s], salts[s] = answers[(nul, me)]
+                commits[s] = None if pub is None else pub[2]
+            elif ok:
+                tags[s], rhos[s], salts[s], commits[s] = int(msg["tag"]), int(msg["rho"]), int(msg["salt"]), msg["commits"]
+            # else: a share that does not open (complained, unanswered): zeros, the slot is dropped
         if rnd in self.corrupt and nuls:              # a malicious member changes slot 0's share
             tags[0] = (tags[0] + 1) % P
         self.party.stdin.write(" ".join(str(x) for x in tags + rhos + salts) + "\n")
         self.party.stdin.flush()
         self.cur = rnd
-        self.rounds[rnd] = {"nuls": nuls, "commits": commits, "shares": [tags, rhos, salts], "sig_pks": sig_pks}
+        self.rounds[rnd] = {"nuls": nuls, "commits": commits, "shares": [tags, rhos, salts], "sig_pks": sig_pks,
+                            "share_faulted": sorted(s for s, nul in enumerate(nuls) if nul in faulted)}
         return True
 
     def op_received(self, rnd):
@@ -494,16 +593,21 @@ class MemberAgent(_Agent):
         from chainfl.anonsystem import round_key_hash
         self.view.sync()
         out = {}
-        with self.lock:
-            msgs = {nul: m for (r, nul), m in self.inbox.items() if r == rnd}
         if rnd in self.rounds and "sig_pks" in self.rounds[rnd]:
             return dict(self.rounds[rnd]["sig_pks"])
         for s, nul in enumerate(sorted(self.view.uploads.get(rnd, []))):
-            m = msgs.get(nul)
-            if m is not None and bytes(self.view.upload_info[(rnd, nul)]["uploadHash"]) == \
-                    round_key_hash(rnd, m["sig_pk"], m["box_pk"], m["commits"]):
-                out[s] = m["sig_pk"]
+            pub = self._slot_pub(rnd, nul)
+            if pub is not None:
+                out[s] = pub[0]
         return out
+
+    def _slot_pub(self, rnd, nul):
+        """(sig_pk, box_pk, commits) of upload nul, each checked against its round-key hash on
+        chain: from the client's own share message, else from the relayed public slot keys."""
+        m, _ = self._pick(rnd, nul)
+        if m is not None:
+            return m["sig_pk"], m["box_pk"], list(m["commits"])
+        return getattr(self, "pub_keys", {}).get((rnd, nul))
 
     def _board_view(self, rnd, log, clients=None):
         """A replica of the round's board from the relayed signed posts; signatures checked with
@@ -744,10 +848,17 @@ class MemberAgent(_Agent):
             dec = info["decide"]
             s_ok, c_ok, flag, pres = dec[:n], dec[n:2 * n], dec[2 * n:3 * n], dec[3 * n:4 * n]
             nuls = info["nuls"]
-            fault = any(info["commits"][s] is not None and outs["cm"][q][s] != int(info["commits"][s][q]) % p_
+            faulted, _ = self._resolve(rnd)          # Step 0: the clients' unanswered share complaints
+            dropped = {s for s, nul in enumerate(nuls) if nul in faulted}
+            info["share_faulted"] = sorted(dropped)
+            fault = any(s not in dropped and info["commits"][s] is not None
+                        and outs["cm"][q][s] != int(info["commits"][s][q]) % p_
                         for s in range(len(nuls)) for q in range(cfg["parties"]))
             try:
                 exp, checked = self._own_checks(rnd, info, public, outs)
+                for s in dropped:
+                    exp[s] = 0
+                checked["share_faulted"] = sorted(dropped)
             except Exception as e:                    # cannot check: no verdicts from this member
                 exp, why = None, f"own check failed: {e}"
             if fault:

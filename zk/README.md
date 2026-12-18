@@ -338,6 +338,7 @@ one-round keys (signing, box, ZK commitment key) and sends no private key anywhe
 | `test_c2_p3.py` | hardened round on slots, in-process, plaintext screening | 18/18 |
 | `test_c2_p4.py` | 13 processes, MPC tag linking from shares, members' own verdicts and own checks of the MPC inputs, members' own keys, beacon and attestations, a cheating client, member, coordinator and withholding dealer, cost report, adversary-view dump and linkage attacks; R3: the server holds no update, sketch or client private key | 38/38 |
 | `test_c2_r3.py` | 13 processes, every C1 client and server attack with the clients' C1 part in their own processes (one attack per round, 12 rounds) | 13/13 |
+| `test_c2_s0.py` | committee upgrade Step 0, share complaints: A the ledger (who may complain and answer, when, closeRound waits); B 13 processes and the MPC, a client's wrong / missing share with and without an answer, a member's false complaint, a member that posts no check, a member that changes a good share | 24/24 |
 
 `test_c2_p4.py` (8 clients, 3 colluders, 10 rounds, one whitewash): the MPC's collusion flags equal
 the plaintext rule on the true identities in every round; client 7's wrong tag (round 3) is caught;
@@ -352,6 +353,34 @@ clients prove in parallel; on one machine they share its cores, so a proof there
 a client's own device. Proving time per circuit on its own is measured by `test_c2_p1.py`.
 
 C1 `test_phase1-5.py` all still pass: 28, 17, 28, 18 and 17 checks.
+
+# Committee upgrade, Step 0: members check their own share (`chainfl/sharecheck.py`)
+
+Before Step 0 a member checked a client's list of share commitments against the round-key hash on
+chain, but not that its own share opens its own commitment. A client could send one member a wrong
+share; the MPC then showed a mismatch for that member, and the round was void with the member
+blamed. Now, before the round closes:
+
+1. every member checks each upload's share and posts `postShareCheck(round, badNullifiers)` (once
+   per round; an empty list when all is well);
+2. a client named in a complaint answers with `answerShareComplaint`: that one share, its salt, the
+   round keys and the commitments, sent through the relayer. One of n additive shares reveals
+   nothing about the tag. Every reader checks the answer off chain (round-key hash, then the
+   Poseidon opening), as with the beacon's group checks; junk answers are ignored;
+3. `closeRound` waits until all members have checked (or `shareWindow` after the last upload, if
+   one is down) and `shareWindow` after the last complaint (`closeAllowedAt`), so the server
+   cannot close before a member can complain or a client can answer. `shareWindow` = 10 s in the
+   process system (`anonprocs.SHARE_WINDOW`), 0 in the in-process tests;
+4. a complaint with no valid answer at close drops the client's slot (verdict rejected); members
+   and coordinator skip it in the share-mismatch check. With a valid answer the complaining member
+   inputs the published share, so a mismatch inside the MPC afterwards can only be that member's.
+
+Members also keep every share message they receive for a nullifier (anyone can send one) and use
+one that matches the chain, and take a slot's signing key from the relayed slot keys (checked
+against the round-key hash) when the client sent them nothing.
+
+Gas (test_c2_s0.py): `postShareCheck` 67,085 mean (about 50k with no complaint), 5 per round;
+`answerShareComplaint` 37,206.
 
 # Phase 5: evaluation (`c2_eval.py`, `c2_linkage.py`, `summarize_c2.py`)
 

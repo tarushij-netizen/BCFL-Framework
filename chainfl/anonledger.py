@@ -17,6 +17,7 @@ never from another party's memory. Transactions that must not be linked to the c
 in `register`.
 """
 import os
+import time
 
 from chainfl import zkstate as Z
 from secure.groth16 import Groth16
@@ -60,7 +61,9 @@ def connect():
     return _project
 
 
-def deploy(server, committee, threshold=3, params=None, tier_weight=None):
+def deploy(server, committee, threshold=3, params=None, tier_weight=None, share_window=0):
+    """share_window: seconds closeRound waits for the members' share checks and the clients'
+    answers to complaints (Step 0); 0 where the members do not check shares (in-process tests)."""
     p = connect()
     params = dict(PARAMS, **(params or {}))
     frm = {"from": server, "silent": True}
@@ -71,7 +74,7 @@ def deploy(server, committee, threshold=3, params=None, tier_weight=None):
                  p.UpdateVerifier.deploy(frm), p.ClaimVerifier.deploy(frm)]
     return p.AnonLedger.deploy([m.address for m in committee], threshold,
                                tuple(params[k] for k in PARAM_ORDER), tier_weight or TIER_WEIGHT,
-                               [v.address for v in verifiers], frm)
+                               [v.address for v in verifiers], int(share_window), frm)
 
 
 def send(fn, *args, sender, value=0, gas_limit=None):
@@ -120,6 +123,9 @@ class ChainView:
         self.vtrees = {}                  # round -> VerdictTree with the final root
         self._block = 0
         self._votes = {}                  # round -> [(root, verdict bytes)]
+        self.share_checks = {}            # round -> {member address}
+        self.share_complaints = {}        # (round, nullifier) -> [member address]
+        self.share_answers = {}           # (round, nullifier, member address lower) -> [answer bytes]
 
     def sync(self):
         from brownie import web3
@@ -141,6 +147,13 @@ class ChainView:
             self.uploads.setdefault(r, []).append(n)
             self.upload_info[(r, n)] = dict(uploadHash=e.args.uploadHash, linkCommit=int(e.args.linkCommit),
                                             tier=int(e.args.tier))
+        for e in ev.get_sequence(self._block, head, "ShareChecked"):
+            self.share_checks.setdefault(int(e.args.round), set()).add(str(e.args.member))
+        for e in ev.get_sequence(self._block, head, "ShareComplaint"):
+            self.share_complaints.setdefault((int(e.args.round), int(e.args.nullifier)), []).append(str(e.args.member))
+        for e in ev.get_sequence(self._block, head, "ShareAnswer"):
+            key = (int(e.args.round), int(e.args.nullifier), str(e.args.member).lower())
+            self.share_answers.setdefault(key, []).append(bytes(e.args.data))
         for e in ev.get_sequence(self._block, head, "VerdictVote"):
             self._votes.setdefault(int(e.args.round), []).append((int(e.args.root), bytes(e.args.verdicts)))
         for e in ev.get_sequence(self._block, head, "VerdictFinal"):
@@ -168,7 +181,16 @@ def submit_uploads(ledger, server, rnd, entries, batch=8):
     return gas
 
 
-def close_round(ledger, server, rnd):
+def close_round(ledger, server, rnd, max_wait=300):
+    """closeRound, once the chain allows it (every member's share check is in and the answer
+    window after the last complaint has passed; AnonLedger.closeAllowedAt)."""
+    from brownie import chain
+    end = time.time() + max_wait
+    while time.time() < end:
+        allowed = int(ledger.closeAllowedAt(rnd))
+        if allowed == 0 or chain.time() >= allowed + 1:
+            break
+        time.sleep(0.5)
     return send(ledger.closeRound, rnd, sender=server)
 
 

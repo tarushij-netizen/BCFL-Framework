@@ -85,6 +85,9 @@ class RemoteBeacon:
         return seed_from_board(self.board, rnd, self.n, self.t)
 
 
+SHARE_WINDOW = 10      # seconds closeRound waits for share checks / answers (Step 0; AnonLedger.shareWindow)
+
+
 class ProcessAnonSystem(AnonSystem):
     def __init__(self, n_clients, malicious=(), epoch_len=Z.E, out_prefix="results/run_onchain", sybil=0,
                  rep_init=0.75, rep_tau=0.6, probation=0, reward_tau=0.9, fund_per_epoch=10 ** 18,
@@ -151,7 +154,8 @@ class ProcessAnonSystem(AnonSystem):
             self.server.transfer(p.hello["address"], "10 ether", silent=True)
         for p in self.client_peers + self.sybil_peers:
             self.server.transfer(p.hello["address"], self.params["stake"] + 10 ** 17, silent=True)
-        self.ledger = deploy(self.server, self.committee, threshold, self.params)
+        self.ledger = deploy(self.server, self.committee, threshold, self.params, share_window=SHARE_WINDOW)
+        self.share_reports = {}                          # round -> each member's complaints (Step 0)
         self.view = ChainView(self.ledger)
         for p in self.members:
             p.call("init", ledger=self.ledger.address)
@@ -249,7 +253,24 @@ class ProcessAnonSystem(AnonSystem):
             if not self.remote_clients:            # C1's client role simulated here: the keys are given
                 slots.ids[s], slots.boxes[s] = Identity(r["sig_sk"]), KeyPair(r["box_sk"])
             slots.share_commits[s] = list(r["commits"])
+        self._share_check(rnd, slots, [self.client_peers[c] for _, c, _ in rows])
         return slots
+
+    def _share_check(self, rnd, slots, peers):
+        """Step 0, before the round closes: every member checks its shares and posts its share
+        check; the clients complained about answer (the opened share, through the relayer)."""
+        pub = [(slots.nullifiers[s], *slots.pub[s]) for s in range(len(slots.nullifiers))]
+        reps = c2net.call_all(self.members, "check_shares", rnd=rnd, slot_pub=pub)
+        self.share_reports[rnd] = {m + 1: r.get("complaints") for m, r in enumerate(reps)}
+        for r in reps:
+            if r.get("gas"):
+                self.gas.setdefault("postShareCheck", []).append(r["gas"])
+        if not any(r.get("complaints") for r in reps):
+            return
+        for pays in c2net.call_all(peers, "share_answers", rnd=rnd):
+            for pay in pays or []:
+                self._gas("answerShareComplaint", send(getattr(self.ledger, pay["fn"]), *pay["args"],
+                                                       sender=self.relayer))
 
     # ------------------------------------------------------------------ C2 R3: clients run their C1 part
     def setup_remote(self, cfg, training=None, global_state=None):

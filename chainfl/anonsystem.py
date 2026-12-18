@@ -144,6 +144,14 @@ class AnonSystem:
         self._new_wallet(c)
 
     # ------------------------------------------------------------------ ChainBoard interface
+    def share_faulted(self, rnd, nullifiers):
+        """Step 0: the slots (positions in `nullifiers`) whose client left a member's share
+        complaint unanswered when the round closed (chainfl/sharecheck.py)."""
+        from chainfl import sharecheck as SC
+        self.view.sync()
+        faulted, _ = SC.resolve(self.view, rnd, SC.committee_addresses(self.ledger))
+        return {s for s, n in enumerate(nullifiers) if n in faulted}
+
     def record_commitments(self, rnd, hashes):
         """C1 commit_uploads: the round's uploads are fixed -> close the round on chain."""
         self._gas("closeRound", close_round(self.ledger, self.server, rnd))

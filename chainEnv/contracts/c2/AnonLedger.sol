@@ -91,6 +91,23 @@ contract AnonLedger is RoundBoard {
     mapping(uint256 => mapping(uint256 => bytes32)) public uploadHash;    // round => nullifier => hash
     mapping(uint256 => uint256) public uploadCount;
 
+    // Step 0 (share complaints). Every member checks, before the round closes, that the tag/rho
+    // share each upload's client sent it opens that client's commitment for this member (bound
+    // in the upload proof's round-key hash). It posts one check per round, naming the uploads
+    // whose share was missing or wrong; the client may answer by publishing that one share (one
+    // of n additive shares: the tag stays hidden). The opening is a Poseidon hash, checked off
+    // chain by every reader, as the beacon's group checks are. A complained slot with no valid
+    // answer before the round closes is the client's fault: it is dropped, and no member is
+    // blamed for it. closeRound waits until every member has checked (or shareWindow after the
+    // last upload, if one is down) and until shareWindow after the last complaint, so a server
+    // cannot close a round before a member can complain or a client can answer.
+    uint256 public immutable shareWindow;                                 // seconds
+    mapping(uint256 => uint256) public lastUploadAt;
+    mapping(uint256 => uint256) public lastComplaintAt;
+    mapping(uint256 => uint256) public shareCheckCount;
+    mapping(uint256 => mapping(address => bool)) public shareChecked;
+    mapping(uint256 => mapping(uint256 => mapping(address => bool))) public shareComplaint;  // round => nullifier => member
+
     mapping(uint256 => uint256) public verdictRoot;
     mapping(uint256 => bool) public verdictFinal;
     mapping(uint256 => mapping(uint256 => uint256)) public rootVotes;    // round => root => votes
@@ -122,6 +139,11 @@ contract AnonLedger is RoundBoard {
     event Joined(uint256 indexed epoch, uint256 newState, uint256 stateIndex);
     event UploadRecorded(uint256 indexed round, uint256 nullifier, bytes32 uploadHash, uint256 linkCommit, uint256 tier);
     event RoundClosed(uint256 indexed round, uint256 uploads);
+    event ShareChecked(uint256 indexed round, address indexed member, uint256 complaints);
+    event ShareComplaint(uint256 indexed round, address indexed member, uint256 nullifier);
+    // data: tag share, rho share, salt (32 bytes each), then the round's signing and box public
+    // keys and the client's n share commitments, as round_key_hash binds them
+    event ShareAnswer(uint256 indexed round, address indexed member, uint256 nullifier, bytes data);
     // verdicts: one byte per upload of the round, in UploadRecorded order (1 accepted, 2 rejected),
     // so every client can rebuild the tree and open its own leaf (and check it gives `root`)
     event VerdictVote(uint256 indexed round, address indexed member, uint256 root, uint256 votes, bytes verdicts);
@@ -138,7 +160,8 @@ contract AnonLedger is RoundBoard {
         uint256 _threshold,
         Params memory _params,
         uint256[3] memory _tierWeight,
-        address[4] memory verifiers      // join, upload, update, claim
+        address[4] memory verifiers,     // join, upload, update, claim
+        uint256 _shareWindow
     ) RoundBoard(_committee, _threshold) {
         require(_params.initRep <= SCALE && _params.tauAgg <= SCALE && _params.thr1 <= SCALE && _params.thr2 <= SCALE
                 && _params.rewardTau <= SCALE && _params.rt1 <= SCALE && _params.rt2 <= SCALE && _params.exitTau <= SCALE,
@@ -149,6 +172,7 @@ contract AnonLedger is RoundBoard {
         require(_params.probation < 2 ** 31, "probation too long");
         params = _params;
         tierWeight = _tierWeight;
+        shareWindow = _shareWindow;
         joinVerifier = IJoinVerifier(verifiers[0]);
         uploadVerifier = IUploadVerifier(verifiers[1]);
         updateVerifier = IUpdateVerifier(verifiers[2]);
@@ -242,11 +266,46 @@ contract AnonLedger is RoundBoard {
             emit UploadRecorded(round, u.nullifier, u.uploadHash, u.linkCommit, u.tier);
         }
         uploadCount[round] += ups.length;
+        if (ups.length > 0) lastUploadAt[round] = block.timestamp;
+    }
+
+    /// A member's share check for the open round: the uploads whose share it did not get, or
+    /// whose share does not open its commitment. Once per member per round.
+    function postShareCheck(uint256 round, uint256[] calldata badNullifiers) external onlyMember {
+        require(round == currentRound && !roundClosed[round], "not the open round");
+        require(!shareChecked[round][msg.sender], "already checked");
+        shareChecked[round][msg.sender] = true;
+        shareCheckCount[round] += 1;
+        for (uint256 i = 0; i < badNullifiers.length; i++) {
+            uint256 nul = badNullifiers[i];
+            require(uploadHash[round][nul] != bytes32(0), "no such upload");
+            require(!shareComplaint[round][nul][msg.sender], "duplicate complaint");
+            shareComplaint[round][nul][msg.sender] = true;
+            emit ShareComplaint(round, msg.sender, nul);
+        }
+        if (badNullifiers.length > 0) lastComplaintAt[round] = block.timestamp;
+        emit ShareChecked(round, msg.sender, badNullifiers.length);
+    }
+
+    /// The answer to a complaint: the share, opened in public. Sent by anyone (the client goes
+    /// through a relayer); readers keep the answers whose opening checks.
+    function answerShareComplaint(uint256 round, uint256 nullifier, address member, bytes calldata data) external {
+        require(!roundClosed[round], "round closed");
+        require(shareComplaint[round][nullifier][member], "no such complaint");
+        require(data.length >= 160, "short answer");
+        emit ShareAnswer(round, member, nullifier, data);
+    }
+
+    /// Earliest block time at which closeRound(round) may be called.
+    function closeAllowedAt(uint256 round) public view returns (uint256 t) {
+        if (shareCheckCount[round] < committee.length && lastUploadAt[round] != 0) t = lastUploadAt[round] + shareWindow;
+        if (lastComplaintAt[round] != 0 && lastComplaintAt[round] + shareWindow > t) t = lastComplaintAt[round] + shareWindow;
     }
 
     /// Fixes the round's uploads (C1 commit-first) and opens the next round.
     function closeRound(uint256 round) external onlyServer {
         require(round == currentRound, "not the open round");
+        require(block.timestamp >= closeAllowedAt(round), "share window open");
         _closeRound(round);
         currentRound = round + 1;
         emit RoundClosed(round, uploadCount[round]);
