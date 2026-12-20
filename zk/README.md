@@ -339,6 +339,7 @@ one-round keys (signing, box, ZK commitment key) and sends no private key anywhe
 | `test_c2_p4.py` | 13 processes, MPC tag linking from shares, members' own verdicts and own checks of the MPC inputs, members' own keys, beacon and attestations, a cheating client, member, coordinator and withholding dealer, cost report, adversary-view dump and linkage attacks; R3: the server holds no update, sketch or client private key | 38/38 |
 | `test_c2_r3.py` | 13 processes, every C1 client and server attack with the clients' C1 part in their own processes (one attack per round, 12 rounds) | 13/13 |
 | `test_c2_s0.py` | committee upgrade Step 0, share complaints: A the ledger (who may complain and answer, when, closeRound waits); B 13 processes and the MPC, a client's wrong / missing share with and without an answer, a member's false complaint, a member that posts no check, a member that changes a good share | 24/24 |
+| `test_c2_s1.py` | committee upgrade Step 1: A the ledger (stake, standby queue, vote-out needs 3 of 5, cuts, withdraw, no standby); B 15 processes and the MPC: a member that changes a share and a member that crashes are voted out and replaced by standbys, the MPC restarts with the new committee, the collusion history comes back from the members' backup shares, a changed backup share switches it off | 41/41 |
 
 `test_c2_p4.py` (8 clients, 3 colluders, 10 rounds, one whitewash): the MPC's collusion flags equal
 the plaintext rule on the true identities in every round; client 7's wrong tag (round 3) is caught;
@@ -381,6 +382,44 @@ against the round-key hash) when the client sent them nothing.
 
 Gas (test_c2_s0.py): `postShareCheck` 67,085 mean (about 50k with no complaint), 5 per round;
 `answerShareComplaint` 37,206.
+
+# Committee upgrade, Step 1: stake, vote-out and standby (`RoundBoard.sol`, `chainfl/anonprocs.py`)
+
+Every seated member deposits `memberStake` (1 ether here, `anonledger.MEMBER_STAKE`) and every
+standby joins a queue with it (`joinStandby`). The server never decides a penalty:
+
+| fault | how the other members see it | vote | cut |
+|---|---|---|---|
+| a member changed a share in the MPC | its share commitment in the MPC output differs from the one the client bound on chain (each member checks its own outputs) | reason 1 | the whole stake |
+| a member crashed or missed a deadline | it posted no share check for the round (public on chain) | reason 2 | `offlineFee` (0.1 ether) |
+
+`threshold` (3 of 5) `voteReplace` votes for the same (committee version, round, member, reason)
+replace the member: the next standby takes its seat (same seat number: the same MPC party and
+board author), `committeeVersion` goes up and the cut stays in the contract (`slashedTotal`). Two
+members cannot remove an honest one. A removed member or a standby that leaves takes back what is
+left (`withdrawStake`). Without a standby nobody can take the seat and the member stays.
+
+The round with the fault is void (no retry: every client counts it as absent, no mask is used
+twice). Every request from the coordinator to a member has a deadline (`BCFL_C2_DEADLINE`, 600 s);
+a member that does not answer, or whose connection is gone, is down, and the round stops before
+the MPC. After the seat change the standby process takes the seat (`take_seat`, checked against
+the chain), every member and client pins the new keys (only for a committee version the chain has
+reached), the clients send their shares to the new member, and the MPC restarts with the new five.
+
+**Collusion-history backup** (`bcfl_screen.mpc` BK, on with `--standby` > 0). The check compares W
+rounds and the last W-1 exist only inside the running MPC. After every round each member's party
+inputs random masks with its shares; the MPC deals a Shamir sharing of the history (degree 2, party
+q at point q + 1) and outputs share_q + mask_q, so only member q can take its share out. At a
+restart each party inputs its share (a new member: zeros); the coordinator names 3 holders and a
+4th to check them (a public choice; the coefficients are fixed in the program); the MPC rebuilds
+the history from the 3, checks the 4th with a random linear combination (only that value is
+revealed) and keeps it only if it agrees. With at most one wrong share among the 4, a wrong share
+can switch the history off (it starts empty, judged again after W rounds) but never change it;
+with fewer than 4 holders it starts empty. Shares are kept per round, so a removed member's old
+share is one point of one round's polynomial (2 more are needed).
+
+Gas (test_c2_s1.py): `voteReplace` 94,675 mean, 131,443 for the vote that changes the seat.
+AnonLedger runtime size 21.5 kB (limit 24.6 kB).
 
 # Phase 5: evaluation (`c2_eval.py`, `c2_linkage.py`, `summarize_c2.py`)
 

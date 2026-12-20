@@ -1,0 +1,12 @@
+10 runs to do (5 in parallel, 5 one at a time)
+[1/10] ok   main/iid_none_fedavg_s1 (6 min so far)
+[2/10] ok   main/iid_none_fedavg_s2 (6 min so far)
+[3/10] ok   main/iid_none_median_s1 (6 min so far)
+[4/10] ok   main/iid_backdoor_fedavg_s3 (12 min so far)
+[5/10] ok   main/iid_backdoor_krum_s3 (12 min so far)
+[6/10] ok   cost/iid_none_fedavg_s1 (14 min so far)
+[7/10] ok   cost/iid_none_median_s1 (16 min so far)
+[8/10] ok   cost/iid_none_krum_s1 (17 min so far)
+[9/10] ok   cost/iid_none_full_s1 (20 min so far)
+[10/10] ok   cost/iid_none_fullmpc_s1 (25 min so far)
+finished in 25 min; failed: none

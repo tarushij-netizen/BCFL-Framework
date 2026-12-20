@@ -165,7 +165,10 @@ class ClientAgent(_Agent):
                 t_p = (t_p + 1) % P                                     # that does not open its commitment
             if p == 1 and cheat == "no_share":
                 continue
-            conn = c2net.connect(port)
+            try:                                        # Step 1: a member that is down gets nothing
+                conn = c2net.connect(port, timeout=5.0)
+            except OSError:
+                continue
             conn.send({"rnd": rnd, "nullifier": inp["nullifier"], "tag": t_p, "rho": rsh[p], "salt": salts[p],
                        "commits": cms, "sig_pk": ident.pk, "box_pk": box.pk})
             conn.close()
@@ -193,11 +196,21 @@ class ClientAgent(_Agent):
         return out
 
     # ------------------------------------------------------------ C2 R3: training and the C1 client role
-    def op_pin_keys(self, members, server, **_):
+    def op_pin_keys(self, members, server, version=0, **_):
+        """Pinned once; Step 1: pinned again only for a newer committee version that the chain
+        has reached (a seat changed by the members' votes, never by the coordinator alone)."""
         keys = ({int(m): bytes(pk) for m, pk in members.items()}, bytes(server))
-        if getattr(self, "pinned", None) is None:
-            self.pinned = keys
+        version = int(version)
+        if getattr(self, "pinned", None) is None or (version > self.pinned_version
+                                                    and int(self.ledger.committeeVersion()) >= version
+                                                    and keys[1] == self.pinned[1]):
+            self.pinned, self.pinned_version = keys, version
         return self.pinned == keys
+
+    def op_set_member_ports(self, member_ports):
+        """Step 1: where each seat's member receives its shares, after a seat change."""
+        self.member_ports = list(member_ports)
+        return True
 
     def op_setup_c1(self, cfg):
         """Public parameters of the C1 round (and the MPC's address); and, if given, the training
@@ -396,8 +409,9 @@ class ClientAgent(_Agent):
 
 # =============================================================================== member
 class MemberAgent(_Agent):
-    def __init__(self, index, share_port):
-        self.index = index                   # 1..n
+    def __init__(self, index, share_port, standby=False):
+        self.index = index                   # 1..n (a standby: its seat once it is seated)
+        self.standby = bool(standby)         # Step 1: waits in the standby queue until seated
         self._chain()
         self.acct = self._new_account()
         self.inbox = {}                      # (round, nullifier) -> [share messages] (anyone can send one)
@@ -431,14 +445,102 @@ class MemberAgent(_Agent):
                 self.inbox.setdefault(key, []).append(msg)
 
     def op_hello(self):
-        return {"address": self.acct.address, "sign_pk": self.sign.pk, "box_pk": self.box.pk}
+        return {"address": self.acct.address, "sign_pk": self.sign.pk, "box_pk": self.box.pk,
+                "standby": self.standby}
+
+    def op_init(self, ledger, **kw):
+        """Step 1: a seated member deposits its stake, a standby joins the queue with it."""
+        super().op_init(ledger, **kw)
+        from chainfl.anonledger import send
+        stake = int(self.ledger.memberStake())
+        if stake:
+            if self.standby:
+                send(self.ledger.joinStandby, sender=self.acct, value=stake)
+            elif int(self.ledger.stakeOf(self.acct.address)) < stake:
+                send(self.ledger.depositStake, sender=self.acct, value=stake)
+        return True
+
+    def op_take_seat(self, seat):
+        """Step 1: the chain seated this standby (committee[seat-1] is its account); from now
+        on it is member `seat` (its board posts, its MPC party seat-1)."""
+        if str(self.ledger.committee(int(seat) - 1)) != str(self.acct.address):
+            return False
+        self.index, self.standby = int(seat), False
+        self.pinned = None                   # pinned again with the new committee's keys
+        return True
+
+    def op_stop_party(self):
+        """Step 1: end this member's MPC party and observer (the MPC restarts with the new seats)."""
+        if self.party is not None:
+            try:
+                self.party.kill()
+                self.party.wait(timeout=10)
+            except Exception:
+                pass
+        self.party = None
+        if self.obs is not None:
+            for s in getattr(self.obs, "sockets", []):
+                try:
+                    s.close()
+                except Exception:
+                    pass
+        self.obs, self.cur = None, None
+        return True
+
+    def op_fault_parties(self, rnd):
+        """Step 1: the MPC parties (0-based) whose share commitment in round rnd differed from
+        the chain's, from this member's own MPC outputs (also when the round was stopped)."""
+        return self._fault_parties(int(rnd))
+
+    def _fault_parties(self, rnd):
+        from mpc.screen_mpc import parse_begin
+        info = self.rounds.get(rnd)
+        if not info or "begin" not in info:
+            return []
+        if "fault_parties" in info:
+            return list(info["fault_parties"])
+        cfg = self.mcfg
+        n, p_ = cfg["n"], cfg["prime"]
+        outs = parse_begin(info["begin"], n, cfg["k"], cfg["c"], cfg["zk"], True, cfg["parties"], p_)
+        nuls = info["nuls"]
+        faulted, _ = self._resolve(rnd)
+        dropped = {s for s, nul in enumerate(nuls) if nul in faulted}
+        info["fault_parties"] = sorted({q for s in range(len(nuls)) for q in range(cfg["parties"])
+                                        if s not in dropped and info["commits"][s] is not None
+                                        and outs["cm"][q][s] != int(info["commits"][s][q]) % p_})
+        return list(info["fault_parties"])
+
+    def op_vote_replace(self, rnd, seat, reason):
+        """Step 1: vote to replace the member in `seat`, after checking the reason itself:
+        1 = in round rnd that member's MPC share commitment differs from the one the client bound
+            (this member's own MPC outputs against the chain);
+        2 = that member posted no share check for round rnd (public on chain).
+        Returns {"voted", "gas", "why"}."""
+        from chainfl.anonledger import send
+        rnd, seat, reason = int(rnd), int(seat), int(reason)
+        target = str(self.ledger.committee(seat - 1))
+        if reason == 1:
+            ok = (seat - 1) in self._fault_parties(rnd)
+            why = "its share commitment in the MPC differs from the chain" if ok else "no such fault seen"
+        elif reason == 2:
+            ok = not self.ledger.shareChecked(rnd, target)
+            why = "no share check on chain" if ok else "it did post its share check"
+        else:
+            ok, why = False, "bad reason"
+        if not ok or seat == self.index:
+            return {"voted": False, "why": why}
+        tx = send(self.ledger.voteReplace, rnd, target, reason, sender=self.acct)
+        return {"voted": True, "gas": int(tx.gas_used), "why": why,
+                "changed": "SeatChanged" in tx.events}
 
     def op_tx(self, fn, args):
         from chainfl.anonledger import send
         return int(send(getattr(self.ledger, fn), *args, sender=self.acct).gas_used)
 
-    def op_corrupt(self, rnd):
+    def op_corrupt(self, rnd, slot=0):
         self.corrupt.add(int(rnd))
+        self.corrupt_slot = getattr(self, "corrupt_slot", {})
+        self.corrupt_slot[int(rnd)] = int(slot)
         return True
 
     def op_share_fault(self, rnd, kind):
@@ -508,11 +610,40 @@ class MemberAgent(_Agent):
         return SC.resolve(self.view, rnd, self._committee)
 
     # ------------------------------------------------------------ MPC
-    def op_start_party(self, argv, cwd, log):
+    def op_corrupt_backup(self):
+        """Test hook: this member changes one value of its backup share before the next restore."""
+        b = getattr(self, "backup", None)
+        if b is not None and b["share"]:
+            b["share"][0] = (b["share"][0] + 1) % P
+        return b is not None
+
+    def op_backup_share(self):
+        """Test/evaluation only: this member's backup share (round, values)."""
+        b = getattr(self, "backup", None)
+        return None if b is None else (b["round"], list(b["share"]))
+
+    def op_backup_round(self):
+        """Step 1: the round of the collusion-history backup share this member holds (None)."""
+        b = getattr(self, "backup", None)
+        return None if b is None else b["round"]
+
+    def op_start_party(self, argv, cwd, log, hb=0, restore_round=None):
+        """Start this member's MPC party. hb > 0 (Step 1 backup): the party first inputs this
+        member's backup share of round restore_round, or zeros. Returns whether it input a share."""
         self.mpc_cfg = dict(cwd=cwd)
+        self.hb = int(hb)
         self.party = subprocess.Popen(argv, cwd=cwd, stdin=subprocess.PIPE, stdout=open(log, "w"),
                                       stderr=subprocess.STDOUT, text=True)
-        return True
+        gave = False
+        if self.hb:
+            b = getattr(self, "backup", None)
+            vals = [0] * self.hb
+            if b is not None and restore_round is not None and b["round"] == int(restore_round) \
+                    and len(b["share"]) == self.hb:
+                vals, gave = list(b["share"]), True
+            self.party.stdin.write(" ".join(str(int(x)) for x in vals) + "\n")
+            self.party.stdin.flush()
+        return gave
 
     def op_connect_observer(self, root, port, parties, client_id, n, k, c, zk, prime):
         from mpc.screen_mpc import _cwd, _load_client_lib
@@ -553,12 +684,15 @@ class MemberAgent(_Agent):
             elif ok:
                 tags[s], rhos[s], salts[s], commits[s] = int(msg["tag"]), int(msg["rho"]), int(msg["salt"]), msg["commits"]
             # else: a share that does not open (complained, unanswered): zeros, the slot is dropped
-        if rnd in self.corrupt and nuls:              # a malicious member changes slot 0's share
-            tags[0] = (tags[0] + 1) % P
-        self.party.stdin.write(" ".join(str(x) for x in tags + rhos + salts) + "\n")
+        if rnd in self.corrupt and nuls:              # a malicious member changes a slot's share (0)
+            s_ = getattr(self, "corrupt_slot", {}).get(rnd, 0)
+            tags[s_] = (tags[s_] + 1) % P
+        masks = [secrets.randbelow(P) for _ in range(getattr(self, "hb", 0))]   # Step 1: backup masks
+        self.party.stdin.write(" ".join(str(x) for x in tags + rhos + salts + masks) + "\n")
         self.party.stdin.flush()
         self.cur = rnd
         self.rounds[rnd] = {"nuls": nuls, "commits": commits, "shares": [tags, rhos, salts], "sig_pks": sig_pks,
+                            "masks": masks,
                             "share_faulted": sorted(s for s, nul in enumerate(nuls) if nul in faulted)}
         return True
 
@@ -570,11 +704,20 @@ class MemberAgent(_Agent):
 
     def op_observe(self, stage, count):
         out = [int(x) for x in self.obs.receive_outputs(count)]
+        if stage == "backup":                         # Step 1: only this member's share, unmasked
+            q, hb = self.index - 1, self.hb
+            masks = self.rounds[self.cur]["masks"]
+            share = [(int(v) - m) % P for v, m in zip(out[q * hb:(q + 1) * hb], masks)]
+            self.backup = {"round": self.cur, "share": share}
+            return True
+        if stage == "restore":
+            self.restored = bool(out[0]) if out else False
+            return out
         if self.cur is not None:
             self.rounds[self.cur][stage] = out
         return out
 
-    def op_pin_keys(self, members, server, boxes=None, addresses=None):
+    def op_pin_keys(self, members, server, boxes=None, addresses=None, version=0):
         """The committee's and the server's public keys (a registry on chain in a deployment),
         and the members' chain addresses. Pinned once: later calls may not change them, and this
         member's own entries must be its own keys."""
@@ -582,8 +725,15 @@ class MemberAgent(_Agent):
                 {int(m): bytes(pk) for m, pk in (boxes or {}).items()}, dict(addresses or {}))
         if keys[0].get(self.index) != self.sign.pk or (keys[2] and keys[2].get(self.index) != self.box.pk):
             return False
-        if getattr(self, "pinned", None) is None:
-            self.pinned = keys
+        version = int(version)
+        if getattr(self, "pinned", None) is None or (
+                version > getattr(self, "pinned_version", 0) and int(self.ledger.committeeVersion()) >= version
+                and keys[1] == self.pinned[1]):
+            # Step 1: a newer committee only as the chain has it (addresses by seat)
+            chain = [str(a) for a in self.ledger.committeeList()]
+            if keys[3] and any(str(keys[3][m]) != chain[m - 1] for m in keys[3]):
+                return False
+            self.pinned, self.pinned_version = keys, version
         return self.pinned == keys
 
     # ------------------------------------------------------------ the member's board view
@@ -851,9 +1001,11 @@ class MemberAgent(_Agent):
             faulted, _ = self._resolve(rnd)          # Step 0: the clients' unanswered share complaints
             dropped = {s for s, nul in enumerate(nuls) if nul in faulted}
             info["share_faulted"] = sorted(dropped)
-            fault = any(s not in dropped and info["commits"][s] is not None
-                        and outs["cm"][q][s] != int(info["commits"][s][q]) % p_
-                        for s in range(len(nuls)) for q in range(cfg["parties"]))
+            fault_parties = sorted({q for s in range(len(nuls)) for q in range(cfg["parties"])
+                                    if s not in dropped and info["commits"][s] is not None
+                                    and outs["cm"][q][s] != int(info["commits"][s][q]) % p_})
+            info["fault_parties"] = fault_parties        # Step 1: whom this member can vote out
+            fault = bool(fault_parties)
             try:
                 exp, checked = self._own_checks(rnd, info, public, outs)
                 for s in dropped:
@@ -922,10 +1074,11 @@ def main():
     ap.add_argument("--index", type=int, required=True)
     ap.add_argument("--coord-port", type=int, required=True)
     ap.add_argument("--share-port", type=int)
+    ap.add_argument("--standby", action="store_true")
     a = ap.parse_args()
     if a.role == "member":
         _no_torch()
-    agent = ClientAgent(a.index) if a.role == "client" else MemberAgent(a.index, a.share_port)
+    agent = ClientAgent(a.index) if a.role == "client" else MemberAgent(a.index, a.share_port, a.standby)
     conn = c2net.connect(a.coord_port)
     conn.send({"role": a.role, "index": a.index, **agent.op_hello()})
     while True:

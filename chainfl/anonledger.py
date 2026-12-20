@@ -61,9 +61,15 @@ def connect():
     return _project
 
 
-def deploy(server, committee, threshold=3, params=None, tier_weight=None, share_window=0):
+MEMBER_STAKE = 10 ** 18          # Step 1: a committee member's or standby's stake (1 ether)
+OFFLINE_FEE = 10 ** 17           # cut for a missed deadline or crash (0.1 ether)
+
+
+def deploy(server, committee, threshold=3, params=None, tier_weight=None, share_window=0,
+           member_stake=MEMBER_STAKE, offline_fee=OFFLINE_FEE):
     """share_window: seconds closeRound waits for the members' share checks and the clients'
-    answers to complaints (Step 0); 0 where the members do not check shares (in-process tests)."""
+    answers to complaints (Step 0); 0 where the members do not check shares (in-process tests).
+    member_stake, offline_fee: Step 1 (seats, stake, standby)."""
     p = connect()
     params = dict(PARAMS, **(params or {}))
     frm = {"from": server, "silent": True}
@@ -74,7 +80,8 @@ def deploy(server, committee, threshold=3, params=None, tier_weight=None, share_
                  p.UpdateVerifier.deploy(frm), p.ClaimVerifier.deploy(frm)]
     return p.AnonLedger.deploy([m.address for m in committee], threshold,
                                tuple(params[k] for k in PARAM_ORDER), tier_weight or TIER_WEIGHT,
-                               [v.address for v in verifiers], int(share_window), frm)
+                               [v.address for v in verifiers], int(share_window),
+                               [int(member_stake), int(offline_fee)], frm)
 
 
 def send(fn, *args, sender, value=0, gas_limit=None):

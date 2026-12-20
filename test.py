@@ -62,6 +62,18 @@ if __name__=="__main__":
                         help="repsketch: rounds a re-registered identity stays out of aggregation (whitewashing fix)")
     parser.add_argument('--collusion-check', action='store_true',
                         help="sketch/repsketch: reject groups of >= 3 clients that push the same direction round after round")
+    parser.add_argument('--collusion-rule', choices=['pairs', 'group'], default='pairs',
+                        help="pairs: each flagged client has group-1 partners above the threshold; "
+                             "group: a group whose mean pairwise cosine is above it")
+    parser.add_argument('--rep-epoch-lag', action='store_true',
+                        help="plaintext repsketch: reputation gates aggregation per epoch (--epoch-len), as in C2")
+    parser.add_argument('--screen-excl-flagged', action='store_true',
+                        help="leave the collusion-flagged clients out of the screening median (plaintext and MPC screening)")
+    parser.add_argument('--clip', action='store_true',
+                        help="repsketch/sketch (plaintext rounds): clip every upload to the median update norm "
+                             "of the round before")
+    parser.add_argument('--noise-lambda', type=float, default=0.0,
+                        help="Gaussian noise of std lambda * clip bound on every coordinate of the aggregate")
     parser.add_argument('--collusion-threshold', type=float, default=0.5,
                         help="collusion check: average pairwise cosine (over the window) that counts two clients as partners")
     parser.add_argument('--screening', choices=['plain', 'mpc', 'mpc-check'], default='plain',
@@ -80,6 +92,9 @@ if __name__=="__main__":
     parser.add_argument('--onchain', action='store_true',
                         help="C2: record pseudonymous commitments, verdicts, reputation and rewards on the chain")
     parser.add_argument('--epoch-len', type=int, default=5, help="C2: rounds per reputation/reward epoch")
+    parser.add_argument('--standby', type=int, default=0,
+                        help="C2 committee Step 1: standby members (staked) that take the seat of a member the "
+                             "others vote out; > 0 also backs up the MPC's collusion history with the members")
     parser.add_argument('--reward-tau', type=float, default=0.9,
                         help="C2: minimum reputation to get rewards (keep above --rep-init so new identities earn nothing at first)")
     parser.add_argument('--attack-mode', choices=['always', 'onoff', 'sleeper'], default='always',
@@ -120,6 +135,7 @@ if __name__=="__main__":
         global_args['alpha'] = args.alpha
     global_args['onchain'] = args.onchain
     global_args['epoch_len'] = args.epoch_len
+    global_args['standby'] = args.standby
     global_args['reward_tau'] = args.reward_tau
     global_args['attack_mode'] = args.attack_mode
     global_args['attack_period'] = args.attack_period
@@ -145,11 +161,15 @@ if __name__=="__main__":
                           'secagg_zk': not args.no_zk, 'secagg_threshold': args.secagg_threshold,
                           'collusion_check': args.collusion_check,
                           'collusion_threshold': args.collusion_threshold,
+                          'collusion_rule': args.collusion_rule, 'clip': args.clip,
+                          'noise_lambda': args.noise_lambda,
+                          'screen_excl_flagged': args.screen_excl_flagged,
                           'dump_screening': args.dump_screening, 'screening': args.screening}
             if args.aggregator == 'repsketch':
                 agg_kwargs.update({'reputation': True, 'rep_init': args.rep_init,
                                    'rep_beta': args.rep_beta, 'rep_tau': args.rep_tau,
-                                   'rep_penalty': args.rep_penalty, 'probation': args.probation})
+                                   'rep_penalty': args.rep_penalty, 'probation': args.probation,
+                                   'rep_epoch_lag': args.epoch_len if args.rep_epoch_lag else 0})
         elif args.aggregator == 'krum':
             agg_kwargs = {'num_byzantine': max(args.num_malicious, 1)}
         algorithm = RobustFL(aggregator=args.aggregator,
@@ -169,6 +189,16 @@ if __name__=="__main__":
                 name += "_dh" if args.secagg == 'dh' else "_hard"
             if args.collusion_check:
                 name += "_col" if args.collusion_threshold == 0.5 else f"_col{args.collusion_threshold:g}"
+                if args.collusion_rule == 'group':
+                    name += "grp"
+            if args.rep_epoch_lag:
+                name += "_lag"
+            if args.screen_excl_flagged:
+                name += "_sxf"
+            if args.clip:
+                name += "_clip"
+            if args.noise_lambda:
+                name += f"_nl{args.noise_lambda:g}"
             if args.screening != 'plain':
                 name += "_mpc" if args.screening == 'mpc' else "_mpcchk"
             if args.probation:

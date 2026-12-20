@@ -59,6 +59,9 @@ def check(name, cond, detail=""):
 
 
 N, COLL, W, THR, GROUP = 8, [0, 1, 2], 3, 0.5, 3
+RULE = os.environ.get("BCFL_P4_RULE", "pairs")     # group: the group collusion rule (THR 0.45)
+if RULE == "group":
+    THR = 0.45
 ROUNDS = int(os.environ.get("BCFL_P4_ROUNDS", "10"))   # 25: also the claims and payouts (G2)
 DUMP = "results/c2p4/dump"
 VIEW = "results/c2p4/view"
@@ -70,7 +73,8 @@ shutil.rmtree(DUMP, ignore_errors=True)
 anon = ProcessAnonSystem(N, malicious=COLL, out_prefix="results/c2p4/test", probation=0)
 ag = sketchSecAggAggregator(sketch_dim=16, secagg="hardened", reputation=True, seed=11, screening="mpc",
                             collusion_check=True, collusion_window=W, collusion_threshold=THR,
-                            collusion_group=GROUP, dump_screening=DUMP)
+                            collusion_group=GROUP, collusion_rule=RULE, dump_screening=DUMP,
+                            screen_excl_flagged=os.environ.get("BCFL_SXF") == "1")
 ag.malicious, ag.attack = list(COLL), "none"
 ag.anon, ag.reputation = anon, None
 ag.board = ChainBoard(anon)
@@ -171,6 +175,14 @@ for x, f in zip(log[:BAD_ROUND], dumps):
     flags = []
     if len(hist) >= W:
         judged = [k for k in keys if all(k in h for h in window)]
+        av = {(a, b): sum(float(h[a] @ h[b]) for h in window) / W for a in judged for b in judged if a != b}
+        if RULE == "group":
+            import itertools
+            for T in itertools.combinations(judged, GROUP):
+                if np.mean([av[a, b] for a, b in itertools.combinations(T, 2)]) > THR:
+                    flags += [k[0] for k in T]
+            judged = []
+            flags = sorted(set(flags))
         for k in judged:
             partners = 0
             for k2 in judged:

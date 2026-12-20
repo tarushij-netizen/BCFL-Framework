@@ -93,7 +93,7 @@ def parse_begin(out, n, k, c, zk, link, parties, p):
 class MPCScreening:
     def __init__(self, n, k, c, window, sim, mag, class_mad, coll_thr, group,
                  parties=5, root=None, port=None, party_port=None, binary="malicious-shamir-party.x",
-                 log_dir=None, observers=0, zk=False, link=False):
+                 log_dir=None, observers=0, zk=False, link=False, rule="pairs", sxf=False, backup=False):
         """observers (Phase 4): number of committee observer clients that receive the same
         authenticated outputs as the coordinator (normally one per committee member).
         link (C2): the inputs are anonymous slots and the collusion check links rounds by each
@@ -115,6 +115,19 @@ class MPCScreening:
         self.args = [str(n), str(k), str(c), str(window), repr(float(sim)), repr(float(mag)),
                      repr(float(class_mad)), repr(float(coll_thr)), str(int(group)), str(int(observers)),
                      str(int(bool(zk))), str(int(bool(link)))] + ([str(parties)] if link else [])
+        if rule not in ("pairs", "group"):
+            raise ValueError(f"rule must be 'pairs' or 'group', got {rule!r}")
+        backup = bool(backup) and bool(link) and window > 1
+        if rule == "group" or sxf or backup:   # the defaults keep the old program name (and its schedule)
+            self.args += ([] if link else ["0"]) + ["1" if rule == "group" else "0"]
+        if sxf or backup:
+            self.args += ["1" if sxf else "0"]
+        if backup:
+            self.args += ["1"]
+        # Step 1 (BK): the collusion history's backup share size per member
+        self.backup = backup
+        self.hb = (window - 1) * (2 * n + n * n) if backup else 0
+        self.last_restored = None
         self.zk = bool(zk)
         self.link = bool(link)
         self.external = bool(link)       # parties and observers run in the committee members' processes
@@ -372,10 +385,44 @@ class MPCScreening:
             self.last_observed_total = [np.array(o, dtype=np.int64) for o in self.observe("total", self.k)]
         else:
             self.last_observed_total = [np.array(o.receive_outputs(self.k), dtype=np.int64) for o in self.obs]
+        if self.backup:                 # each member takes its own masked share of the history
+            self.coord.receive_outputs(self.parties * self.hb)
+            self.observe("backup", self.parties * self.hb)
         self.last_seconds = time.perf_counter() - self._t0
         self.total_seconds += self.last_seconds
         self.rounds += 1
         return total
+
+    @staticmethod
+    def backup_combos(parties):
+        """k = 1.. of the start-up restore: (holders, check holder), as bcfl_screen.mpc lists them."""
+        import itertools
+        deg = parties // 2
+        return [(S, D) for S in itertools.combinations(range(parties), deg + 1) for D in range(parties) if D not in S]
+
+    def restore(self, holders):
+        """BK, at start-up: holders = parties (0-based) that input a share of the same backup.
+        Picks the combination of the first deg+1 of them checked by the next one (k = 0: start
+        empty) and returns whether the MPC kept the rebuilt history."""
+        k = 0
+        hs = sorted(holders)
+        deg = self.parties // 2
+        if len(hs) >= deg + 2:
+            k = self.backup_combos(self.parties).index((tuple(hs[:deg + 1]), hs[deg + 1])) + 1
+        self._send_public([k])
+        ok = int(self.coord.receive_outputs(1)[0])
+        self.observe("restore", 1)
+        self.last_restored = (k, bool(ok))
+        return bool(ok)
+
+    def restart_base(self):
+        """Step 1: before the MPC starts again with a new committee (after stop()): fresh party
+        ports, no round in progress. The program starts over, so the collusion history inside
+        it is empty (it is judged again once W rounds of tags have passed)."""
+        self.party_port += 50
+        self.stage, self.pending, self.current_round = None, False, None
+        self.restarts = getattr(self, "restarts", 0) + 1
+        return self
 
     def stop(self):
         if self.coord is not None:

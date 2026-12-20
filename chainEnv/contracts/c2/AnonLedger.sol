@@ -161,8 +161,9 @@ contract AnonLedger is RoundBoard {
         Params memory _params,
         uint256[3] memory _tierWeight,
         address[4] memory verifiers,     // join, upload, update, claim
-        uint256 _shareWindow
-    ) RoundBoard(_committee, _threshold) {
+        uint256 _shareWindow,
+        uint256[2] memory _stake         // member stake, offline fee (Step 1)
+    ) RoundBoard(_committee, _threshold, _stake[0], _stake[1]) {
         require(_params.initRep <= SCALE && _params.tauAgg <= SCALE && _params.thr1 <= SCALE && _params.thr2 <= SCALE
                 && _params.rewardTau <= SCALE && _params.rt1 <= SCALE && _params.rt2 <= SCALE && _params.exitTau <= SCALE,
                 "threshold above 1.0");

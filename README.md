@@ -121,7 +121,11 @@ rounds; stakes come back on exit only with good reputation. Details, parameters,
 setup: `zk/README.md`. Tests: `python test_c2_p1.py` (circuits), `python test_c2_p2.py` (ledger,
 Anvil), `python test_c2_p3.py` (hardened round on slots), `python test_c2_p4.py` (separate processes,
 MPC collusion check by tag from the clients' shares; needs BCFL_MPSPDZ), `python test_c2_s0.py` (members
-check their own shares, Step 0; needs BCFL_MPSPDZ, or `--ledger` for the chain part). Evaluation:
+check their own shares, Step 0; needs BCFL_MPSPDZ, or `--ledger` for the chain part), `python test_c2_s1.py`
+(committee Step 1: member stake, vote-out, standby replacement and the collusion-history backup; needs
+BCFL_MPSPDZ, or `--ledger`; in runs: `--standby 2`). Stealthy collusion (non-IID backdoor that poisons
+only part of each batch): `--collusion-rule group --collusion-threshold 0.45 --screen-excl-flagged`
+(plaintext and MPC); `clipcol_eval.py` is the plaintext comparison that chose them. Evaluation:
 `python c2_eval.py` (all attacks, IID / non-IID, 3 seeds, whitewash, Sybil, on-off, sleeper,
 collusion), `python summarize_c2.py` (tables incl. linkage attacks and cost, `results/c2eval/summary.md`).
 

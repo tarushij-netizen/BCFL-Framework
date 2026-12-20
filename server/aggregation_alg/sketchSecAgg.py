@@ -119,12 +119,14 @@ def server_unmask_sum(masked, accepted, n, round_seed, d, mask_scale=100.0):
     return total
 
 
-def screen(vectors, similarity_threshold, magnitude_ratio):
-    """Same rule as similarityAggregator, applied to any set of vectors (here: sketches)."""
+def screen(vectors, similarity_threshold, magnitude_ratio, ref=None):
+    """Same rule as similarityAggregator, applied to any set of vectors (here: sketches).
+    ref: indices whose median is the consensus and the norm reference (default: all)."""
     V = np.stack(vectors)
-    consensus = np.median(V, axis=0)
+    R = V if ref is None else V[list(ref)]
+    consensus = np.median(R, axis=0)
     norms = np.linalg.norm(V, axis=1)
-    med = float(np.median(norms))
+    med = float(np.median(np.linalg.norm(R, axis=1)))
     sims = [cosine_similarity(v, consensus) for v in V]
     ratios = [float(x / med) if med > 0 else 0.0 for x in norms]
     accepted = [i for i in range(len(V)) if sims[i] >= similarity_threshold and ratios[i] <= magnitude_ratio]
@@ -148,18 +150,23 @@ class Reputation:
     have no probation. probation=0 = earlier behaviour. The aggregator calls tick() once per
     round, after deciding who is eligible."""
 
-    def __init__(self, init=0.75, beta=0.7, tau=0.6, penalty=0.5, probation=0):
+    def __init__(self, init=0.75, beta=0.7, tau=0.6, penalty=0.5, probation=0, epoch_lag=0):
         self.init, self.beta, self.tau, self.penalty = init, beta, tau, penalty
         self.probation = probation
         self.r = {}
         self.on_probation = {}      # id -> rounds of probation left
+        # epoch_lag = E > 0 (as in C2): eligibility and weight use the reputation as it stood at
+        # the start of the epoch (E rounds), the verdicts of an epoch count from the next one
+        self.epoch_lag, self._rounds, self._gate = int(epoch_lag), 0, {}
 
     def get(self, i):
+        if self.epoch_lag:
+            return self._gate.get(i, self.init)
         return self.r.get(i, self.init)
 
     def update(self, verdicts):
         for i, v in verdicts.items():
-            r = self.get(i)
+            r = self.r.get(i, self.init)
             self.r[i] = self.beta * r + (1 - self.beta) if v else self.penalty * r
 
     def eligible(self, ids):
@@ -169,6 +176,7 @@ class Reputation:
         """Client i comes back under a brand-new identity (whitewashing): fresh reputation,
         and `probation` rounds outside aggregation."""
         self.r.pop(i, None)
+        self._gate.pop(i, None)
         if self.probation > 0:
             self.on_probation[i] = self.probation
         else:
@@ -176,13 +184,16 @@ class Reputation:
 
     def tick(self):
         """One round has passed."""
+        self._rounds += 1
+        if self.epoch_lag and self._rounds % self.epoch_lag == 0:
+            self._gate = dict(self.r)
         for i in list(self.on_probation):
             self.on_probation[i] -= 1
             if self.on_probation[i] <= 0:
                 del self.on_probation[i]
 
 
-def collusion_flags(cos_hist, ages, window, threshold, group):
+def collusion_flags(cos_hist, ages, window, threshold, group, rule="pairs"):
     """Collusion check (aimed at the non-IID backdoor). cos_hist: the last `window` per-round
     matrices of pairwise cosine between clients' centred sketches. A client seen for at least
     `window` rounds is flagged when at least group-1 other such clients have an average cosine
@@ -194,6 +205,19 @@ def collusion_flags(cos_hist, ages, window, threshold, group):
     if len(cos_hist) < window or len(judged) < group:
         return [], 0.0
     avg = np.mean(np.stack(list(cos_hist)[-window:]), axis=0)
+    if rule == "group":
+        # a group of `group` judged clients whose pairwise window-average cosines have a MEAN above
+        # `threshold`: all of them are flagged. Colluders that poison only part of each batch share
+        # the backdoor direction but each keeps its own data's direction, so single pairs can fall
+        # under the threshold while the group as a whole stays above it (test of 18 Dec 2026).
+        import itertools
+        flagged, cmax = set(), 0.0
+        for T in itertools.combinations(judged, group):
+            m = float(np.mean([avg[i, j] for i, j in itertools.combinations(T, 2)]))
+            cmax = max(cmax, m)
+            if m > threshold:
+                flagged |= set(T)
+        return sorted(flagged), round(cmax, 3)
     flagged, cmax = [], 0.0
     for i in judged:
         partners = [j for j in judged if j != i and avg[i, j] > threshold]
@@ -211,8 +235,26 @@ class sketchSecAggAggregator(_PoolMixin, ServerAggregator):
                  c1_attack="none", beacon_n=5, beacon_t=3, probation=0, collusion_check=False,
                  collusion_window=3, collusion_threshold=0.5, collusion_group=3, dump_screening=None,
                  screening="plain", secagg_vss=True, server_checks=True, server_attack="none",
-                 secagg_zk=True, model=None, args=None):
+                 secagg_zk=True, collusion_rule="pairs", clip=False, noise_lambda=0.0,
+                 screen_excl_flagged=False, rep_epoch_lag=0,
+                 model=None, args=None):
         ServerAggregator.__init__(self, model, args)
+        if collusion_rule not in ("pairs", "group"):
+            raise ValueError(f"collusion_rule must be 'pairs' or 'group', got {collusion_rule!r}")
+        self.collusion_rule = collusion_rule
+        # the clients the collusion check flags are left out of the screening median (and norm
+        # median), so a flagged group does not pull the consensus its way (plaintext and MPC: SXF)
+        self.screen_excl_flagged = bool(screen_excl_flagged)
+        # Norm bound + noise (prototype, plaintext rounds only): every upload is clipped to the
+        # bound C (the median update norm of the round before; of the round itself in round 0) --
+        # all clients, attackers too, as a check of the upload's norm would enforce -- and Gaussian
+        # noise of std noise_lambda * C is added to every coordinate of the aggregate update.
+        if (clip or noise_lambda) and secagg == "hardened":
+            raise ValueError("clip / noise_lambda: plaintext prototype only (secagg 'sim' or 'dh') for now")
+        self.clip, self.noise_lambda = bool(clip), float(noise_lambda)
+        self._clip_next = None
+        self.last_clip_bound, self.last_clipped = None, []
+        self._noise_rng = np.random.default_rng([int(seed), 0xC11B])
         if secagg not in ("sim", "dh", "hardened"):
             raise ValueError(f"secagg must be 'sim', 'dh' or 'hardened', got {secagg!r}")
         if c1_attack not in ("none", "sketchlie", "nullspace", "badshare", "badreveal", "commitlie", "pairlie"):
@@ -275,7 +317,8 @@ class sketchSecAggAggregator(_PoolMixin, ServerAggregator):
         # are rejected. Privacy cost: the profile hints at the client's label mix.
         self.class_check = class_check
         self.class_mad = class_mad
-        self.reputation = Reputation(rep_init, rep_beta, rep_tau, rep_penalty, probation) if reputation else None
+        self.reputation = Reputation(rep_init, rep_beta, rep_tau, rep_penalty, probation,
+                                     epoch_lag=rep_epoch_lag) if reputation else None
         self.collusion_check = collusion_check
         self.collusion_window, self.collusion_threshold = collusion_window, collusion_threshold
         self.collusion_group = collusion_group
@@ -411,8 +454,15 @@ class sketchSecAggAggregator(_PoolMixin, ServerAggregator):
             self._cos_hist = (self._cos_hist + [C @ C.T])[-self.collusion_window:]
             ages = {i: (0 if i in absent else a) for i, a in self._ages.items()}
             flagged, self.last_collusion_max = collusion_flags(
-                self._cos_hist, ages, self.collusion_window, self.collusion_threshold, self.collusion_group)
+                self._cos_hist, ages, self.collusion_window, self.collusion_threshold, self.collusion_group,
+                rule=self.collusion_rule)
             coll_flag = [i in flagged for i in range(n)]
+            ref = [r for r, i in enumerate(present) if not coll_flag[i]]
+            if self.screen_excl_flagged and flagged and len(ref) >= 2:
+                acc_p, sims_p, ratios_p = screen([sketches[i] for i in present], self.similarity_threshold,
+                                                 self.magnitude_ratio, ref=ref)
+                for r, i in enumerate(present):
+                    screen_ok[i], sims[i], ratios[i] = r in acc_p, sims_p[r], ratios_p[r]
         return screen_ok, class_ok, coll_flag, sims, ratios
 
     def _checks_mpc(self, sketch_ints, profiles, n, weights, absent=frozenset()):
@@ -535,7 +585,16 @@ class sketchSecAggAggregator(_PoolMixin, ServerAggregator):
         if self.anon is not None:
             if hasattr(self.anon, "pin_keys"):          # C2 Phase 4: members check the board themselves
                 self.anon.pin_keys(member_pks, self._ids["server"].pk)
+            if hasattr(self.anon, "committee_listeners"):
+                self.anon.committee_listeners.append(self._committee_changed)
             self._anon_round_keys()
+
+    def _committee_changed(self, version):
+        """Step 1: seats changed on chain (the members' votes): the new members' signing keys
+        replace the old ones in the board registry, and every member and client pins them again."""
+        member_pks = self.anon.member_keys()
+        self.relay.registry.keys["member"] = dict(member_pks)
+        self.anon.pin_keys(member_pks, self._ids["server"].pk, version=version)
 
     def _anon_round_keys(self):
         """C2: this round's client signing keys and box keys, one per slot (bound on chain).
@@ -803,9 +862,16 @@ class sketchSecAggAggregator(_PoolMixin, ServerAggregator):
         t0 = time.perf_counter()
         dh_round = DHSecAggRound(n, d, self.secagg_threshold) if self.secagg == "dh" else None
         packages = []
-        for i, m in enumerate(models):
-            u_true = _flatten(m, keys) - ref
-            u, u_sk = self._adversary(i, u_true, (h, s))    # the legacy sketch is public: (h, s)
+        ups = [self._adversary(i, _flatten(m, keys) - ref, (h, s)) for i, m in enumerate(models)]
+        if self.clip:
+            norms = [float(np.linalg.norm(u)) for u, _ in ups]
+            C = self._clip_next if self._clip_next is not None else float(np.median(norms))
+            self._clip_next = float(np.median(norms))
+            self.last_clip_bound = C
+            self.last_clipped = [i for i, nm in enumerate(norms) if nm > C]
+            ups = [(u * min(1.0, C / nm), u_sk * min(1.0, C / nm)) if nm > 0 else (u, u_sk)
+                   for (u, u_sk), nm in zip(ups, norms)]
+        for i, (m, (u, u_sk)) in enumerate(zip(models, ups)):     # the legacy sketch is public: (h, s)
             x = u if weights is None else weights[i] * u
             if dh_round is not None:
                 masked = dh_round.client_upload(i, x)
@@ -817,6 +883,10 @@ class sketchSecAggAggregator(_PoolMixin, ServerAggregator):
         self.last_update_hashes = [hashlib.sha256(p[0].tobytes()).digest() for p in packages]
         # server side: sees only packages
         mean_update, accepted, sims, ratios = self._server_round(packages, d, round_seed, n, weights, dh_round)
+        if self.noise_lambda > 0 and mean_update is not None:
+            C = self.last_clip_bound if self.last_clip_bound is not None else float(np.median(
+                [np.linalg.norm(u) for u, _ in ups]))
+            mean_update = mean_update + self._noise_rng.normal(0.0, self.noise_lambda * C, size=mean_update.shape)
         self.last_secagg_seconds = time.perf_counter() - t0
         if dh_round is not None:
             logger.info(f"[sketchSecAgg] round {self.round}: DH secure aggregation {self.last_secagg_seconds:.2f}s "
@@ -868,7 +938,9 @@ class sketchSecAggAggregator(_PoolMixin, ServerAggregator):
                                     self.collusion_threshold, self.collusion_group,
                                     parties=self.beacon_n,
                                     observers=len(self.beacon.members) if self.relay is not None else 0,
-                                    zk=self.secagg_zk, link=self.anon is not None)
+                                    zk=self.secagg_zk, link=self.anon is not None,
+                                    rule=self.collusion_rule, sxf=self.screen_excl_flagged,
+                                    backup=bool(getattr(self.anon, "history_backup", False)))
             if self.anon is not None:
                 # C2: the committee members run the MPC parties and observers in their own processes
                 if not hasattr(self.anon, "attach_mpc"):
@@ -1244,6 +1316,14 @@ class sketchSecAggAggregator(_PoolMixin, ServerAggregator):
             raise ValueError("remote clients (C2 R3) need the relayed board, VSS and ZK (hardened defaults)")
         rnd = self.round
         anon, slots = self.anon, self.anon_slots
+        if getattr(slots, "void", None):                # Step 1: a member is down: no round at all
+            self.last_alarms, self.last_checks_accepted = [slots.void], None
+            self.last_link_rejected, self._member_fault = [], []
+            self._aborted.add(rnd)
+            self.last_sum_check = False
+            print(f"[sketchSecAgg] round {rnd}: COMMITTEE MEMBER DOWN ({slots.void}); round void")
+            self.last_secagg_seconds = time.perf_counter() - t0
+            return None, [], [], []
         self.last_alarms, self.last_privacy_breach = [], None
         self.last_checks_accepted = []
         self.last_link_rejected = []

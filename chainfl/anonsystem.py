@@ -63,6 +63,7 @@ class RoundSlots:
         self.order, self.nullifiers, self.tiers, self.links = [], [], [], []
         self.ids, self.boxes, self.tags, self.rhos = {}, {}, {}, {}
         self.share_commits = {}          # Phase 4: slot -> commitments to its tag/rho shares, per member
+        self.void = None                 # Step 1: why the round cannot run (a member is down)
 
     @property
     def n(self):

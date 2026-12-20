@@ -1,0 +1,974 @@
+diff --git a/README.md b/README.md
+index 6a26e78..13a057e 100644
+--- a/README.md
++++ b/README.md
+@@ -120,7 +120,8 @@ outputs. Rewards vest over 3 epochs and are paid by tier x accepted
+ rounds; stakes come back on exit only with good reputation. Details, parameters, gas and the trusted
+ setup: `zk/README.md`. Tests: `python test_c2_p1.py` (circuits), `python test_c2_p2.py` (ledger,
+ Anvil), `python test_c2_p3.py` (hardened round on slots), `python test_c2_p4.py` (separate processes,
+-MPC collusion check by tag from the clients' shares; needs BCFL_MPSPDZ). Evaluation:
++MPC collusion check by tag from the clients' shares; needs BCFL_MPSPDZ), `python test_c2_s0.py` (members
++check their own shares, Step 0; needs BCFL_MPSPDZ, or `--ledger` for the chain part). Evaluation:
+ `python c2_eval.py` (all attacks, IID / non-IID, 3 seeds, whitewash, Sybil, on-off, sleeper,
+ collusion), `python summarize_c2.py` (tables incl. linkage attacks and cost, `results/c2eval/summary.md`).
+ 
+diff --git a/chainEnv/contracts/c2/AnonLedger.sol b/chainEnv/contracts/c2/AnonLedger.sol
+index 0def649..7a0e335 100644
+--- a/chainEnv/contracts/c2/AnonLedger.sol
++++ b/chainEnv/contracts/c2/AnonLedger.sol
+@@ -91,6 +91,23 @@ contract AnonLedger is RoundBoard {
+     mapping(uint256 => mapping(uint256 => bytes32)) public uploadHash;    // round => nullifier => hash
+     mapping(uint256 => uint256) public uploadCount;
+ 
++    // Step 0 (share complaints). Every member checks, before the round closes, that the tag/rho
++    // share each upload's client sent it opens that client's commitment for this member (bound
++    // in the upload proof's round-key hash). It posts one check per round, naming the uploads
++    // whose share was missing or wrong; the client may answer by publishing that one share (one
++    // of n additive shares: the tag stays hidden). The opening is a Poseidon hash, checked off
++    // chain by every reader, as the beacon's group checks are. A complained slot with no valid
++    // answer before the round closes is the client's fault: it is dropped, and no member is
++    // blamed for it. closeRound waits until every member has checked (or shareWindow after the
++    // last upload, if one is down) and until shareWindow after the last complaint, so a server
++    // cannot close a round before a member can complain or a client can answer.
++    uint256 public immutable shareWindow;                                 // seconds
++    mapping(uint256 => uint256) public lastUploadAt;
++    mapping(uint256 => uint256) public lastComplaintAt;
++    mapping(uint256 => uint256) public shareCheckCount;
++    mapping(uint256 => mapping(address => bool)) public shareChecked;
++    mapping(uint256 => mapping(uint256 => mapping(address => bool))) public shareComplaint;  // round => nullifier => member
++
+     mapping(uint256 => uint256) public verdictRoot;
+     mapping(uint256 => bool) public verdictFinal;
+     mapping(uint256 => mapping(uint256 => uint256)) public rootVotes;    // round => root => votes
+@@ -122,6 +139,11 @@ contract AnonLedger is RoundBoard {
+     event Joined(uint256 indexed epoch, uint256 newState, uint256 stateIndex);
+     event UploadRecorded(uint256 indexed round, uint256 nullifier, bytes32 uploadHash, uint256 linkCommit, uint256 tier);
+     event RoundClosed(uint256 indexed round, uint256 uploads);
++    event ShareChecked(uint256 indexed round, address indexed member, uint256 complaints);
++    event ShareComplaint(uint256 indexed round, address indexed member, uint256 nullifier);
++    // data: tag share, rho share, salt (32 bytes each), then the round's signing and box public
++    // keys and the client's n share commitments, as round_key_hash binds them
++    event ShareAnswer(uint256 indexed round, address indexed member, uint256 nullifier, bytes data);
+     // verdicts: one byte per upload of the round, in UploadRecorded order (1 accepted, 2 rejected),
+     // so every client can rebuild the tree and open its own leaf (and check it gives `root`)
+     event VerdictVote(uint256 indexed round, address indexed member, uint256 root, uint256 votes, bytes verdicts);
+@@ -138,7 +160,8 @@ contract AnonLedger is RoundBoard {
+         uint256 _threshold,
+         Params memory _params,
+         uint256[3] memory _tierWeight,
+-        address[4] memory verifiers      // join, upload, update, claim
++        address[4] memory verifiers,     // join, upload, update, claim
++        uint256 _shareWindow
+     ) RoundBoard(_committee, _threshold) {
+         require(_params.initRep <= SCALE && _params.tauAgg <= SCALE && _params.thr1 <= SCALE && _params.thr2 <= SCALE
+                 && _params.rewardTau <= SCALE && _params.rt1 <= SCALE && _params.rt2 <= SCALE && _params.exitTau <= SCALE,
+@@ -149,6 +172,7 @@ contract AnonLedger is RoundBoard {
+         require(_params.probation < 2 ** 31, "probation too long");
+         params = _params;
+         tierWeight = _tierWeight;
++        shareWindow = _shareWindow;
+         joinVerifier = IJoinVerifier(verifiers[0]);
+         uploadVerifier = IUploadVerifier(verifiers[1]);
+         updateVerifier = IUpdateVerifier(verifiers[2]);
+@@ -242,11 +266,46 @@ contract AnonLedger is RoundBoard {
+             emit UploadRecorded(round, u.nullifier, u.uploadHash, u.linkCommit, u.tier);
+         }
+         uploadCount[round] += ups.length;
++        if (ups.length > 0) lastUploadAt[round] = block.timestamp;
++    }
++
++    /// A member's share check for the open round: the uploads whose share it did not get, or
++    /// whose share does not open its commitment. Once per member per round.
++    function postShareCheck(uint256 round, uint256[] calldata badNullifiers) external onlyMember {
++        require(round == currentRound && !roundClosed[round], "not the open round");
++        require(!shareChecked[round][msg.sender], "already checked");
++        shareChecked[round][msg.sender] = true;
++        shareCheckCount[round] += 1;
++        for (uint256 i = 0; i < badNullifiers.length; i++) {
++            uint256 nul = badNullifiers[i];
++            require(uploadHash[round][nul] != bytes32(0), "no such upload");
++            require(!shareComplaint[round][nul][msg.sender], "duplicate complaint");
++            shareComplaint[round][nul][msg.sender] = true;
++            emit ShareComplaint(round, msg.sender, nul);
++        }
++        if (badNullifiers.length > 0) lastComplaintAt[round] = block.timestamp;
++        emit ShareChecked(round, msg.sender, badNullifiers.length);
++    }
++
++    /// The answer to a complaint: the share, opened in public. Sent by anyone (the client goes
++    /// through a relayer); readers keep the answers whose opening checks.
++    function answerShareComplaint(uint256 round, uint256 nullifier, address member, bytes calldata data) external {
++        require(!roundClosed[round], "round closed");
++        require(shareComplaint[round][nullifier][member], "no such complaint");
++        require(data.length >= 160, "short answer");
++        emit ShareAnswer(round, member, nullifier, data);
++    }
++
++    /// Earliest block time at which closeRound(round) may be called.
++    function closeAllowedAt(uint256 round) public view returns (uint256 t) {
++        if (shareCheckCount[round] < committee.length && lastUploadAt[round] != 0) t = lastUploadAt[round] + shareWindow;
++        if (lastComplaintAt[round] != 0 && lastComplaintAt[round] + shareWindow > t) t = lastComplaintAt[round] + shareWindow;
+     }
+ 
+     /// Fixes the round's uploads (C1 commit-first) and opens the next round.
+     function closeRound(uint256 round) external onlyServer {
+         require(round == currentRound, "not the open round");
++        require(block.timestamp >= closeAllowedAt(round), "share window open");
+         _closeRound(round);
+         currentRound = round + 1;
+         emit RoundClosed(round, uploadCount[round]);
+diff --git a/chainfl/anonledger.py b/chainfl/anonledger.py
+index c459708..fbac9d0 100644
+--- a/chainfl/anonledger.py
++++ b/chainfl/anonledger.py
+@@ -17,6 +17,7 @@ never from another party's memory. Transactions that must not be linked to the c
+ in `register`.
+ """
+ import os
++import time
+ 
+ from chainfl import zkstate as Z
+ from secure.groth16 import Groth16
+@@ -60,7 +61,9 @@ def connect():
+     return _project
+ 
+ 
+-def deploy(server, committee, threshold=3, params=None, tier_weight=None):
++def deploy(server, committee, threshold=3, params=None, tier_weight=None, share_window=0):
++    """share_window: seconds closeRound waits for the members' share checks and the clients'
++    answers to complaints (Step 0); 0 where the members do not check shares (in-process tests)."""
+     p = connect()
+     params = dict(PARAMS, **(params or {}))
+     frm = {"from": server, "silent": True}
+@@ -71,7 +74,7 @@ def deploy(server, committee, threshold=3, params=None, tier_weight=None):
+                  p.UpdateVerifier.deploy(frm), p.ClaimVerifier.deploy(frm)]
+     return p.AnonLedger.deploy([m.address for m in committee], threshold,
+                                tuple(params[k] for k in PARAM_ORDER), tier_weight or TIER_WEIGHT,
+-                               [v.address for v in verifiers], frm)
++                               [v.address for v in verifiers], int(share_window), frm)
+ 
+ 
+ def send(fn, *args, sender, value=0, gas_limit=None):
+@@ -120,6 +123,9 @@ class ChainView:
+         self.vtrees = {}                  # round -> VerdictTree with the final root
+         self._block = 0
+         self._votes = {}                  # round -> [(root, verdict bytes)]
++        self.share_checks = {}            # round -> {member address}
++        self.share_complaints = {}        # (round, nullifier) -> [member address]
++        self.share_answers = {}           # (round, nullifier, member address lower) -> [answer bytes]
+ 
+     def sync(self):
+         from brownie import web3
+@@ -141,6 +147,13 @@ class ChainView:
+             self.uploads.setdefault(r, []).append(n)
+             self.upload_info[(r, n)] = dict(uploadHash=e.args.uploadHash, linkCommit=int(e.args.linkCommit),
+                                             tier=int(e.args.tier))
++        for e in ev.get_sequence(self._block, head, "ShareChecked"):
++            self.share_checks.setdefault(int(e.args.round), set()).add(str(e.args.member))
++        for e in ev.get_sequence(self._block, head, "ShareComplaint"):
++            self.share_complaints.setdefault((int(e.args.round), int(e.args.nullifier)), []).append(str(e.args.member))
++        for e in ev.get_sequence(self._block, head, "ShareAnswer"):
++            key = (int(e.args.round), int(e.args.nullifier), str(e.args.member).lower())
++            self.share_answers.setdefault(key, []).append(bytes(e.args.data))
+         for e in ev.get_sequence(self._block, head, "VerdictVote"):
+             self._votes.setdefault(int(e.args.round), []).append((int(e.args.root), bytes(e.args.verdicts)))
+         for e in ev.get_sequence(self._block, head, "VerdictFinal"):
+@@ -168,7 +181,16 @@ def submit_uploads(ledger, server, rnd, entries, batch=8):
+     return gas
+ 
+ 
+-def close_round(ledger, server, rnd):
++def close_round(ledger, server, rnd, max_wait=300):
++    """closeRound, once the chain allows it (every member's share check is in and the answer
++    window after the last complaint has passed; AnonLedger.closeAllowedAt)."""
++    from brownie import chain
++    end = time.time() + max_wait
++    while time.time() < end:
++        allowed = int(ledger.closeAllowedAt(rnd))
++        if allowed == 0 or chain.time() >= allowed + 1:
++            break
++        time.sleep(0.5)
+     return send(ledger.closeRound, rnd, sender=server)
+ 
+ 
+diff --git a/chainfl/anonprocs.py b/chainfl/anonprocs.py
+index 49e700c..fd68376 100644
+--- a/chainfl/anonprocs.py
++++ b/chainfl/anonprocs.py
+@@ -85,6 +85,9 @@ class RemoteBeacon:
+         return seed_from_board(self.board, rnd, self.n, self.t)
+ 
+ 
++SHARE_WINDOW = 10      # seconds closeRound waits for share checks / answers (Step 0; AnonLedger.shareWindow)
++
++
+ class ProcessAnonSystem(AnonSystem):
+     def __init__(self, n_clients, malicious=(), epoch_len=Z.E, out_prefix="results/run_onchain", sybil=0,
+                  rep_init=0.75, rep_tau=0.6, probation=0, reward_tau=0.9, fund_per_epoch=10 ** 18,
+@@ -151,7 +154,8 @@ class ProcessAnonSystem(AnonSystem):
+             self.server.transfer(p.hello["address"], "10 ether", silent=True)
+         for p in self.client_peers + self.sybil_peers:
+             self.server.transfer(p.hello["address"], self.params["stake"] + 10 ** 17, silent=True)
+-        self.ledger = deploy(self.server, self.committee, threshold, self.params)
++        self.ledger = deploy(self.server, self.committee, threshold, self.params, share_window=SHARE_WINDOW)
++        self.share_reports = {}                          # round -> each member's complaints (Step 0)
+         self.view = ChainView(self.ledger)
+         for p in self.members:
+             p.call("init", ledger=self.ledger.address)
+@@ -249,8 +253,25 @@ class ProcessAnonSystem(AnonSystem):
+             if not self.remote_clients:            # C1's client role simulated here: the keys are given
+                 slots.ids[s], slots.boxes[s] = Identity(r["sig_sk"]), KeyPair(r["box_sk"])
+             slots.share_commits[s] = list(r["commits"])
++        self._share_check(rnd, slots, [self.client_peers[c] for _, c, _ in rows])
+         return slots
+ 
++    def _share_check(self, rnd, slots, peers):
++        """Step 0, before the round closes: every member checks its shares and posts its share
++        check; the clients complained about answer (the opened share, through the relayer)."""
++        pub = [(slots.nullifiers[s], *slots.pub[s]) for s in range(len(slots.nullifiers))]
++        reps = c2net.call_all(self.members, "check_shares", rnd=rnd, slot_pub=pub)
++        self.share_reports[rnd] = {m + 1: r.get("complaints") for m, r in enumerate(reps)}
++        for r in reps:
++            if r.get("gas"):
++                self.gas.setdefault("postShareCheck", []).append(r["gas"])
++        if not any(r.get("complaints") for r in reps):
++            return
++        for pays in c2net.call_all(peers, "share_answers", rnd=rnd):
++            for pay in pays or []:
++                self._gas("answerShareComplaint", send(getattr(self.ledger, pay["fn"]), *pay["args"],
++                                                       sender=self.relayer))
++
+     # ------------------------------------------------------------------ C2 R3: clients run their C1 part
+     def setup_remote(self, cfg, training=None, global_state=None):
+         """Every client agent gets the round's public parameters (and its training setup: shard
+diff --git a/chainfl/anonsystem.py b/chainfl/anonsystem.py
+index e539af7..8edf30f 100644
+--- a/chainfl/anonsystem.py
++++ b/chainfl/anonsystem.py
+@@ -144,6 +144,14 @@ class AnonSystem:
+         self._new_wallet(c)
+ 
+     # ------------------------------------------------------------------ ChainBoard interface
++    def share_faulted(self, rnd, nullifiers):
++        """Step 0: the slots (positions in `nullifiers`) whose client left a member's share
++        complaint unanswered when the round closed (chainfl/sharecheck.py)."""
++        from chainfl import sharecheck as SC
++        self.view.sync()
++        faulted, _ = SC.resolve(self.view, rnd, SC.committee_addresses(self.ledger))
++        return {s for s, n in enumerate(nullifiers) if n in faulted}
++
+     def record_commitments(self, rnd, hashes):
+         """C1 commit_uploads: the round's uploads are fixed -> close the round on chain."""
+         self._gas("closeRound", close_round(self.ledger, self.server, rnd))
+diff --git a/chainfl/c2agent.py b/chainfl/c2agent.py
+index 171c6e5..76ff0e0 100644
+--- a/chainfl/c2agent.py
++++ b/chainfl/c2agent.py
+@@ -33,13 +33,9 @@ sys.path.insert(0, os.path.dirname(_HERE))
+ 
+ from chainfl import c2net                                # noqa: E402
+ from chainfl import zkstate as Z                         # noqa: E402
+-from secure.poseidon import P, poseidon                  # noqa: E402
+-
+-T_SHARE = 11          # Poseidon domain of a share commitment: P(11, tag share, rho share, salt)
+-
+-
+-def share_commit(t, r, s):
+-    return poseidon(T_SHARE, t, r, s)
++from chainfl import sharecheck as SC                     # noqa: E402
++from chainfl.sharecheck import T_SHARE, share_commit     # noqa: E402,F401
++from secure.poseidon import P                            # noqa: E402
+ 
+ 
+ def additive_shares(x, n):
+@@ -159,11 +155,18 @@ class ClientAgent(_Agent):
+         a, b, c = self._prove("upload", inp)
+         entry = (a, b, c, inp["stateRoot"], inp["nullifier"], kh, inp["linkCommit"], inp["tier"])
+         self.rkeys = getattr(self, "rkeys", {})
+-        self.rkeys[rnd] = {"ident": ident, "box": box, "nullifier": int(inp["nullifier"]), "tier": int(inp["tier"])}
++        self.rkeys[rnd] = {"ident": ident, "box": box, "nullifier": int(inp["nullifier"]), "tier": int(inp["tier"]),
++                           "shares": (tsh, rsh, salts, cms)}
+         self.rkeys = {r: v for r, v in self.rkeys.items() if r >= rnd - 1}
++        cheat = self.cheat.get(rnd)
+         for p, port in enumerate(self.member_ports):   # each member gets its own share, directly
++            t_p = tsh[p]
++            if p == 1 and cheat in ("bad_share", "bad_share_silent"):   # test: member 2 gets a share
++                t_p = (t_p + 1) % P                                     # that does not open its commitment
++            if p == 1 and cheat == "no_share":
++                continue
+             conn = c2net.connect(port)
+-            conn.send({"rnd": rnd, "nullifier": inp["nullifier"], "tag": tsh[p], "rho": rsh[p], "salt": salts[p],
++            conn.send({"rnd": rnd, "nullifier": inp["nullifier"], "tag": t_p, "rho": rsh[p], "salt": salts[p],
+                        "commits": cms, "sig_pk": ident.pk, "box_pk": box.pk})
+             conn.close()
+         out = {"entry": entry, "sig_pk": ident.pk, "box_pk": box.pk, "commits": cms, "ms": self.last_ms}
+@@ -171,6 +174,24 @@ class ClientAgent(_Agent):
+             out.update(sig_sk=ident.private_bytes(), box_sk=box.private_bytes())
+         return out
+ 
++    def op_share_answers(self, rnd):
++        """Step 0: the answers to the members' complaints about this client's upload of round rnd
++        -- the complained share, opened -- as transactions for the relayer (the client's own
++        account would link the upload to its registration)."""
++        rk = getattr(self, "rkeys", {}).get(rnd)
++        if rk is None or self.cheat.get(rnd) == "bad_share_silent":
++            return []
++        self.view.sync()
++        nul = rk["nullifier"]
++        tsh, rsh, salts, cms = rk["shares"]
++        committee = SC.committee_addresses(self.ledger)
++        out = []
++        for addr in self.view.share_complaints.get((rnd, nul), []):
++            q = [a.lower() for a in committee].index(str(addr).lower())
++            data = SC.encode_answer(tsh[q], rsh[q], salts[q], rk["ident"].pk, rk["box"].pk, cms)
++            out.append({"fn": "answerShareComplaint", "args": [rnd, nul, str(addr), data]})
++        return out
++
+     # ------------------------------------------------------------ C2 R3: training and the C1 client role
+     def op_pin_keys(self, members, server, **_):
+         keys = ({int(m): bytes(pk) for m, pk in members.items()}, bytes(server))
+@@ -379,7 +400,7 @@ class MemberAgent(_Agent):
+         self.index = index                   # 1..n
+         self._chain()
+         self.acct = self._new_account()
+-        self.inbox = {}                      # (round, nullifier) -> share message
++        self.inbox = {}                      # (round, nullifier) -> [share messages] (anyone can send one)
+         self.lock = threading.Lock()
+         self.party = self.obs = None
+         self.rounds = {}                     # round -> what this member input and observed
+@@ -402,8 +423,12 @@ class MemberAgent(_Agent):
+                 conn.close()
+             except Exception:
+                 continue
++            try:
++                key = (int(msg["rnd"]), int(msg["nullifier"]))
++            except (KeyError, TypeError, ValueError):
++                continue
+             with self.lock:
+-                self.inbox[(int(msg["rnd"]), int(msg["nullifier"]))] = msg
++                self.inbox.setdefault(key, []).append(msg)
+ 
+     def op_hello(self):
+         return {"address": self.acct.address, "sign_pk": self.sign.pk, "box_pk": self.box.pk}
+@@ -416,6 +441,72 @@ class MemberAgent(_Agent):
+         self.corrupt.add(int(rnd))
+         return True
+ 
++    def op_share_fault(self, rnd, kind):
++        """Test hook (Step 0): 'false_complaint' complains about slot 0's good share;
++        'no_check' posts no share check this round."""
++        self.share_test = getattr(self, "share_test", {})
++        self.share_test[int(rnd)] = kind
++        return True
++
++    # ------------------------------------------------------------ Step 0: share check
++    def _pick(self, rnd, nul):
++        """(message, opens) for upload nul: a received message whose round keys and commitments
++        match what the upload proof bound on chain, preferring one whose share opens this member's
++        commitment; (None, False) if none matches."""
++        from chainfl.anonsystem import round_key_hash
++        kh = bytes(self.view.upload_info[(rnd, nul)]["uploadHash"])
++        with self.lock:
++            msgs = list(self.inbox.get((rnd, nul), []))
++        good = []
++        for m in msgs:
++            try:
++                if round_key_hash(rnd, m["sig_pk"], m["box_pk"], m["commits"]) == kh:
++                    good.append(m)
++            except Exception:
++                continue
++        for m in good:
++            if SC.msg_opens(m, self.index - 1):
++                return m, True
++        return (good[0], False) if good else (None, False)
++
++    def op_check_shares(self, rnd, wait=10, slot_pub=None):
++        """Before the round closes: check that every upload's share opens this member's
++        commitment, and post the share check naming the ones that do not (or never came).
++        slot_pub: the round's public slot keys [(nullifier, sig_pk, box_pk, commits)] as the
++        coordinator relays them; kept only where they give the upload's round-key hash (a member
++        that got no share message still needs the slot's signing key to read the board)."""
++        from chainfl.anonsystem import round_key_hash
++        self.view.sync()
++        nuls = sorted(self.view.uploads.get(rnd, []))
++        self.pub_keys = {k: v for k, v in getattr(self, "pub_keys", {}).items() if k[0] >= rnd - 1}
++        for nul, spk, bpk, cms in slot_pub or []:
++            info = self.view.upload_info.get((rnd, int(nul)))
++            if info is not None and round_key_hash(rnd, spk, bpk, cms) == bytes(info["uploadHash"]):
++                self.pub_keys[(rnd, int(nul))] = (spk, bpk, list(cms))
++        deadline = time.time() + wait
++        bad = []
++        for nul in nuls:
++            while True:
++                m, ok = self._pick(rnd, nul)
++                if ok or time.time() > deadline:
++                    break
++                time.sleep(0.05)
++            if not ok:
++                bad.append(nul)
++        test = getattr(self, "share_test", {}).get(int(rnd))
++        if test == "no_check":
++            return {"complaints": None, "gas": 0}
++        if test == "false_complaint" and nuls and nuls[0] not in bad:
++            bad.append(nuls[0])
++        gas = self._btx("postShareCheck", rnd, bad)
++        return {"complaints": bad, "gas": gas}
++
++    def _resolve(self, rnd):
++        self.view.sync()
++        if not hasattr(self, "_committee"):
++            self._committee = SC.committee_addresses(self.ledger)
++        return SC.resolve(self.view, rnd, self._committee)
++
+     # ------------------------------------------------------------ MPC
+     def op_start_party(self, argv, cwd, log):
+         self.mpc_cfg = dict(cwd=cwd)
+@@ -440,27 +531,35 @@ class MemberAgent(_Agent):
+         n = self.mcfg["n"]
+         tags, rhos, salts, commits = [0] * n, [0] * n, [0] * n, [None] * n
+         sig_pks = {}
++        faulted, answers = self._resolve(rnd)
++        me = self.index - 1
+         deadline = time.time() + 30
+         for s, nul in enumerate(nuls):
+             while True:
+-                with self.lock:
+-                    msg = self.inbox.pop((rnd, nul), None)
+-                if msg is not None or time.time() > deadline:
++                msg, ok = self._pick(rnd, nul)
++                if ok or time.time() > deadline:
+                     break
+                 time.sleep(0.05)
+-            if msg is None:
+-                continue
+-            kh = round_key_hash(rnd, msg["sig_pk"], msg["box_pk"], msg["commits"])
+-            if bytes(self.view.upload_info[(rnd, nul)]["uploadHash"]) != kh:
+-                continue                              # not what the client's proof bound: ignored
+-            tags[s], rhos[s], salts[s], commits[s] = int(msg["tag"]), int(msg["rho"]), int(msg["salt"]), msg["commits"]
+-            sig_pks[s] = msg["sig_pk"]
++            pub = self._slot_pub(rnd, nul)
++            with self.lock:
++                self.inbox.pop((rnd, nul), None)
++            if pub is not None:
++                sig_pks[s] = pub[0]
++            if msg is None and (nul, me) not in answers:
++                continue                              # nothing that the client's proof bound: zeros
++            if (nul, me) in answers:                  # complained and answered: the published share
++                tags[s], rhos[s], salts[s] = answers[(nul, me)]
++                commits[s] = None if pub is None else pub[2]
++            elif ok:
++                tags[s], rhos[s], salts[s], commits[s] = int(msg["tag"]), int(msg["rho"]), int(msg["salt"]), msg["commits"]
++            # else: a share that does not open (complained, unanswered): zeros, the slot is dropped
+         if rnd in self.corrupt and nuls:              # a malicious member changes slot 0's share
+             tags[0] = (tags[0] + 1) % P
+         self.party.stdin.write(" ".join(str(x) for x in tags + rhos + salts) + "\n")
+         self.party.stdin.flush()
+         self.cur = rnd
+-        self.rounds[rnd] = {"nuls": nuls, "commits": commits, "shares": [tags, rhos, salts], "sig_pks": sig_pks}
++        self.rounds[rnd] = {"nuls": nuls, "commits": commits, "shares": [tags, rhos, salts], "sig_pks": sig_pks,
++                            "share_faulted": sorted(s for s, nul in enumerate(nuls) if nul in faulted)}
+         return True
+ 
+     def op_received(self, rnd):
+@@ -494,17 +593,22 @@ class MemberAgent(_Agent):
+         from chainfl.anonsystem import round_key_hash
+         self.view.sync()
+         out = {}
+-        with self.lock:
+-            msgs = {nul: m for (r, nul), m in self.inbox.items() if r == rnd}
+         if rnd in self.rounds and "sig_pks" in self.rounds[rnd]:
+             return dict(self.rounds[rnd]["sig_pks"])
+         for s, nul in enumerate(sorted(self.view.uploads.get(rnd, []))):
+-            m = msgs.get(nul)
+-            if m is not None and bytes(self.view.upload_info[(rnd, nul)]["uploadHash"]) == \
+-                    round_key_hash(rnd, m["sig_pk"], m["box_pk"], m["commits"]):
+-                out[s] = m["sig_pk"]
++            pub = self._slot_pub(rnd, nul)
++            if pub is not None:
++                out[s] = pub[0]
+         return out
+ 
++    def _slot_pub(self, rnd, nul):
++        """(sig_pk, box_pk, commits) of upload nul, each checked against its round-key hash on
++        chain: from the client's own share message, else from the relayed public slot keys."""
++        m, _ = self._pick(rnd, nul)
++        if m is not None:
++            return m["sig_pk"], m["box_pk"], list(m["commits"])
++        return getattr(self, "pub_keys", {}).get((rnd, nul))
++
+     def _board_view(self, rnd, log, clients=None):
+         """A replica of the round's board from the relayed signed posts; signatures checked with
+         the pinned keys (and the slot keys), anchors read from the chain."""
+@@ -744,10 +848,17 @@ class MemberAgent(_Agent):
+             dec = info["decide"]
+             s_ok, c_ok, flag, pres = dec[:n], dec[n:2 * n], dec[2 * n:3 * n], dec[3 * n:4 * n]
+             nuls = info["nuls"]
+-            fault = any(info["commits"][s] is not None and outs["cm"][q][s] != int(info["commits"][s][q]) % p_
++            faulted, _ = self._resolve(rnd)          # Step 0: the clients' unanswered share complaints
++            dropped = {s for s, nul in enumerate(nuls) if nul in faulted}
++            info["share_faulted"] = sorted(dropped)
++            fault = any(s not in dropped and info["commits"][s] is not None
++                        and outs["cm"][q][s] != int(info["commits"][s][q]) % p_
+                         for s in range(len(nuls)) for q in range(cfg["parties"]))
+             try:
+                 exp, checked = self._own_checks(rnd, info, public, outs)
++                for s in dropped:
++                    exp[s] = 0
++                checked["share_faulted"] = sorted(dropped)
+             except Exception as e:                    # cannot check: no verdicts from this member
+                 exp, why = None, f"own check failed: {e}"
+             if fault:
+diff --git a/chainfl/sharecheck.py b/chainfl/sharecheck.py
+new file mode 100644
+index 0000000..9772318
+--- /dev/null
++++ b/chainfl/sharecheck.py
+@@ -0,0 +1,92 @@
++"""
++C2 Step 0: share complaints (AnonLedger.postShareCheck / answerShareComplaint).
++
++Each client splits its collusion tag and rho into one additive share per committee member, commits
++to every share (Poseidon, share_commit) and binds the commitments in its upload proof through the
++round-key hash. Before the round closes, every member checks that the share it received opens its
++own commitment; it names the uploads whose share is missing or wrong in its share check on chain.
++The client may answer by publishing that one share. Readers (every member) check an answer
++off chain: the round keys and commitments must give the upload's round-key hash, and the share
++must open the complaining member's commitment.
++
++A slot with a complaint that has no valid answer by the time the round closes is the client's
++fault: every member drops it (its verdict is "rejected") and skips it in the share-mismatch check,
++so no member is blamed for a share it never had. A valid answer keeps the slot; the complaining
++member then inputs the published share, so a mismatch inside the MPC afterwards is that member's.
++"""
++from secure.poseidon import poseidon
++
++T_SHARE = 11          # Poseidon domain of a share commitment: P(11, tag share, rho share, salt)
++W = 32
++
++
++def share_commit(t, r, s):
++    return poseidon(T_SHARE, t, r, s)
++
++
++def encode_answer(tag, rho, salt, sig_pk, box_pk, commits):
++    return (b"".join(int(x).to_bytes(W, "big") for x in (tag, rho, salt)) + bytes(sig_pk) + bytes(box_pk)
++            + b"".join(int(c).to_bytes(W, "big") for c in commits))
++
++
++def decode_answer(data, n):
++    data = bytes(data)
++    if len(data) != (5 + n) * W:
++        return None
++    word = [data[i:i + W] for i in range(0, len(data), W)]
++    return {"tag": int.from_bytes(word[0], "big"), "rho": int.from_bytes(word[1], "big"),
++            "salt": int.from_bytes(word[2], "big"), "sig_pk": word[3], "box_pk": word[4],
++            "commits": [int.from_bytes(w, "big") for w in word[5:]]}
++
++
++def answer_opens(data, rnd, upload_hash, q, n):
++    """(tag, rho, salt) if `data` is a valid answer for member q (0-based) of an upload whose
++    round-key hash on chain is `upload_hash`; else None."""
++    from chainfl.anonsystem import round_key_hash
++    a = decode_answer(data, n)
++    if a is None:
++        return None
++    if round_key_hash(rnd, a["sig_pk"], a["box_pk"], a["commits"]) != bytes(upload_hash):
++        return None
++    if share_commit(a["tag"], a["rho"], a["salt"]) != a["commits"][q]:
++        return None
++    return a["tag"], a["rho"], a["salt"]
++
++
++def msg_opens(msg, q):
++    """Does a client's share message open its own commitment for member q (0-based)?"""
++    try:
++        return share_commit(int(msg["tag"]), int(msg["rho"]), int(msg["salt"])) == int(msg["commits"][q])
++    except (KeyError, IndexError, TypeError, ValueError):
++        return False
++
++
++def committee_addresses(ledger):
++    return [str(ledger.committee(i)) for i in range(int(ledger.committeeSize()))]
++
++
++def resolve(view, rnd, committee):
++    """From the chain (view synced after the round closed): per upload nullifier of round rnd,
++    the members (0-based) whose complaint has no valid answer ("faulted": the client's fault),
++    and the valid answers {(nullifier, q): (tag, rho, salt)}."""
++    n = len(committee)
++    index = {a.lower(): q for q, a in enumerate(committee)}
++    faulted, answers = {}, {}
++    for (r, nul), members in view.share_complaints.items():
++        if r != rnd:
++            continue
++        info = view.upload_info.get((rnd, nul))
++        for addr in members:
++            q = index.get(str(addr).lower())
++            if q is None:
++                continue
++            ok = None
++            for data in view.share_answers.get((rnd, nul, str(addr).lower()), []):
++                ok = answer_opens(data, rnd, info["uploadHash"], q, n) if info else None
++                if ok is not None:
++                    break
++            if ok is None:
++                faulted.setdefault(nul, set()).add(q)
++            else:
++                answers[(nul, q)] = ok
++    return faulted, answers
+diff --git a/server/aggregation_alg/sketchSecAgg.py b/server/aggregation_alg/sketchSecAgg.py
+index 6ba9896..993802c 100644
+--- a/server/aggregation_alg/sketchSecAgg.py
++++ b/server/aggregation_alg/sketchSecAgg.py
+@@ -885,10 +885,14 @@ class sketchSecAggAggregator(_PoolMixin, ServerAggregator):
+         shared another tag than the one bound to its secret, and the slot is not valid."""
+         sl = self.anon_slots
+         h = outs["link"]
++        # Step 0: a slot whose client left a member's share complaint unanswered is the client's
++        # fault (dropped), not that member's
++        dropped = self.anon.share_faulted(self.round, sl.nullifiers) if hasattr(self.anon, "share_faulted") else set()
++        self.last_share_dropped = sorted(dropped)
+         self._member_fault = [(p, i) for p, cms in enumerate(outs["cm"]) for i in range(len(h))
+-                              if present[i] and sl.share_commits.get(i) is not None
++                              if present[i] and i not in dropped and sl.share_commits.get(i) is not None
+                               and int(cms[i]) != int(sl.share_commits[i][p])]
+-        ok = [bool(present[i]) and int(h[i]) == int(sl.links[i]) for i in range(len(h))]
++        ok = [bool(present[i]) and i not in dropped and int(h[i]) == int(sl.links[i]) for i in range(len(h))]
+         self.last_link_rejected = [i for i in range(len(h)) if present[i] and not ok[i]]
+         self._link_outs = [int(x) for x in h]
+         if self.relay is not None:
+diff --git a/test_c2_s0.py b/test_c2_s0.py
+new file mode 100644
+index 0000000..0e2f779
+--- /dev/null
++++ b/test_c2_s0.py
+@@ -0,0 +1,282 @@
++"""
++C2 committee upgrade, Step 0: a member checks the share it received before the round closes.
++
++Each client splits its collusion tag and rho into one additive share per committee member and
++binds a Poseidon commitment to every share in its upload proof. Before Step 0 a member only checked
++the list of commitments against the chain, not that its own share opens its own commitment: a
++client could send one member a wrong share, the mismatch then showed up inside the MPC as that
++member's, and the round was void. Now every member posts a share check on chain naming the uploads
++whose share is missing or wrong; the client can answer by publishing that one share; an unanswered
++complaint drops the client's slot (verdict: rejected) and nobody else is blamed.
++
++  A  the ledger (Anvil only): who may complain and answer, when, and that closeRound waits
++  B  the full system (13 processes, MPC; needs BCFL_MPSPDZ):
++       round 0  no fault
++       round 1  client 4 sends member 2 a wrong share and does not answer: slot dropped, round kept
++       round 2  client 5 sends member 2 a wrong share and answers: slot kept
++       round 3  member 3 complains about a good share: the client answers, slot kept
++       round 4  client 6 sends member 2 nothing and answers; member 4 posts no share check
++       round 5  member 2 changes a share it got right: the round is void (it is the member's fault)
++
++    python test_c2_s0.py            # A and B
++    python test_c2_s0.py --ledger   # A only
++"""
++import os
++import sys
++import time
++import types
++
++import numpy as np
++
++if "client.clients" not in sys.modules:
++    try:
++        import torch  # noqa: F401
++    except ImportError:
++        stub = types.ModuleType("client.clients")
++        stub.Client = object
++        sys.modules["client.clients"] = stub
++
++from chainfl import sharecheck as SC                                 # noqa: E402
++from chainfl import zkstate as Z                                     # noqa: E402
++from chainfl.anonledger import (AnonClient, ChainView, close_round, connect, deploy,    # noqa: E402
++                                send, submit_uploads)
++from chainfl.anonsystem import round_key_hash                        # noqa: E402
++from chainfl.c2agent import additive_shares                          # noqa: E402
++
++passed = total = 0
++
++
++def check(name, cond, detail=""):
++    global passed, total
++    total += 1
++    passed += bool(cond)
++    print(f"  [{'ok' if cond else 'FAIL'}] {name}" + (f"  ({detail})" if detail else ""))
++
++
++def reverts(fn, reason, name):
++    try:
++        fn()
++        check(name, False, "did not revert")
++    except Exception as e:
++        msg = str(e)
++        check(name, reason in msg, "" if reason in msg else msg.splitlines()[0][:90])
++
++
++# =========================================================================== A
++def part_a():
++    print("A. the ledger")
++    connect()
++    from brownie import accounts, chain
++    server, relayer = accounts[0], accounts[1]
++    committee = [accounts.add() for _ in range(5)]
++    regs = [accounts.add() for _ in range(3)]
++    for a in committee + regs:
++        server.transfer(a, "1 ether", silent=True)
++    WIN = 4
++    L = deploy(server, committee, threshold=3, share_window=WIN)
++    view = ChainView(L)
++    C = [AnonClient(L, view) for _ in range(3)]
++    for c, a in zip(C, regs):
++        c.register(a)
++        c.join(relayer)
++    addr = [str(m.address) for m in committee]
++    check("shareWindow set at deployment", int(L.shareWindow()) == WIN)
++
++    def round_uploads(r):
++        out = []
++        for c in C:
++            from secure.channel import KeyPair
++            from secure.signing import Identity
++            ident, box = Identity(), KeyPair()
++            tag, rho = Z.rand_field(), Z.rand_field()
++            tsh, rsh = additive_shares(tag, 5), additive_shares(rho, 5)
++            salts = [Z.rand_field() for _ in range(5)]
++            cms = [SC.share_commit(t, r_, s) for t, r_, s in zip(tsh, rsh, salts)]
++            kh = round_key_hash(r, ident.pk, box.pk, cms)
++            e, _ = c.upload_entry(r, kh)
++            out.append(dict(entry=e, nul=int(e[4]), tsh=tsh, rsh=rsh, salts=salts, cms=cms, sig=ident.pk, box=box.pk))
++        submit_uploads(L, server, r, [u["entry"] for u in out])
++        view.sync()
++        return out
++
++    def answer(u, q):
++        return SC.encode_answer(u["tsh"][q], u["rsh"][q], u["salts"][q], u["sig"], u["box"], u["cms"])
++
++    # ---- round 0: complaint answered
++    r = 0
++    U = round_uploads(r)
++    reverts(lambda: L.postShareCheck(r, [], {"from": regs[0], "silent": True}), "only committee",
++            "a non-member cannot post a share check")
++    reverts(lambda: L.postShareCheck(r, [12345], {"from": committee[0], "silent": True}), "no such upload",
++            "a complaint about an upload that is not on chain is refused")
++    send(L.postShareCheck, r, [U[0]["nul"]], sender=committee[0])
++    for m in committee[1:4]:
++        send(L.postShareCheck, r, [], sender=m)
++    reverts(lambda: L.postShareCheck(r, [], {"from": committee[0], "silent": True}), "already checked",
++            "one share check per member per round")
++    reverts(lambda: L.answerShareComplaint(r, U[0]["nul"], addr[1], answer(U[0], 1), {"from": relayer, "silent": True}),
++            "no such complaint", "an answer to a complaint nobody made is refused")
++    reverts(lambda: L.closeRound(r, {"from": server, "silent": True}), "share window open",
++            "closeRound right after a complaint (and with member 5's check missing) reverts")
++    send(L.answerShareComplaint, r, U[0]["nul"], addr[0], answer(U[0], 0), sender=relayer)
++    send(L.answerShareComplaint, r, U[0]["nul"], addr[0], b"\x00" * 200, sender=relayer)   # junk from anyone
++    t0 = time.time()
++    close_round(L, server, r)
++    check("close_round waits for the window, then closes", bool(L.roundClosed(r)) and time.time() - t0 >= 1,
++          f"waited {time.time() - t0:.1f}s")
++    reverts(lambda: L.answerShareComplaint(r, U[0]["nul"], addr[0], answer(U[0], 0), {"from": relayer, "silent": True}),
++            "round closed", "no answers after the round closed")
++    reverts(lambda: L.postShareCheck(r, [], {"from": committee[4], "silent": True}), "not the open round",
++            "no share checks after the round closed")
++    view.sync()
++    faulted, answers = SC.resolve(view, r, addr)
++    u = U[0]
++    check("a valid answer resolves the complaint (junk answers are ignored)",
++          faulted == {} and answers == {(u["nul"], 0): (u["tsh"][0], u["rsh"][0], u["salts"][0])})
++
++    # ---- round 1: complaints without valid answers
++    r = 1
++    U = round_uploads(r)
++    send(L.postShareCheck, r, [U[0]["nul"], U[1]["nul"], U[2]["nul"]], sender=committee[1])
++    for m in committee[2:]:
++        send(L.postShareCheck, r, [], sender=m)
++    wrong = dict(U[1], tsh=[(x + 1) % Z.P for x in U[1]["tsh"]])
++    send(L.answerShareComplaint, r, U[1]["nul"], addr[1], answer(wrong, 1), sender=relayer)      # does not open
++    other = dict(U[2], cms=U[1]["cms"])
++    send(L.answerShareComplaint, r, U[2]["nul"], addr[1], answer(other, 1), sender=relayer)      # wrong round keys
++    close_round(L, server, r)
++    view.sync()
++    faulted, answers = SC.resolve(view, r, addr)
++    check("no answer, a share that does not open, and an answer with other round keys all leave the "
++          "complaint open: the client's fault", faulted == {U[0]["nul"]: {1}, U[1]["nul"]: {1}, U[2]["nul"]: {1}}
++          and answers == {}, str(faulted))
++
++    # ---- round 2: every member checked, no complaint -> no wait
++    r = 2
++    U = round_uploads(r)
++    for m in committee:
++        send(L.postShareCheck, r, [], sender=m)
++    check("all 5 checks in, no complaint: the round may close at once", int(L.closeAllowedAt(r)) == 0)
++    send(L.closeRound, r, sender=server)
++    check("... and closes without waiting", bool(L.roundClosed(r)))
++
++    # ---- round 3: a member that never checks only delays the close by the window
++    r = 3
++    U = round_uploads(r)
++    for m in committee[:4]:
++        send(L.postShareCheck, r, [], sender=m)
++    allowed = int(L.closeAllowedAt(r))
++    check("4 of 5 checks: the close waits shareWindow after the last upload",
++          allowed > 0 and allowed <= chain.time() + WIN + 1, f"{allowed - chain.time()}s from now")
++    close_round(L, server, r)
++    check("... then closes", bool(L.roundClosed(r)))
++
++
++# =========================================================================== B
++def part_b():
++    print("\nB. the full system (13 processes, MPC)")
++    from chainfl.anonprocs import ProcessAnonSystem
++    from chainfl.chainboard import ChainBoard
++    from mpc.screen_mpc import BN254_R
++    from server.aggregation_alg.similarityAgg import _float_keys
++    from server.aggregation_alg.sketchSecAgg import sketchSecAggAggregator
++    N, W, ROUNDS = 8, 3, 6
++    anon = ProcessAnonSystem(N, malicious=(), out_prefix="results/c2s0/test", probation=0, base_port=15300)
++    ag = sketchSecAggAggregator(sketch_dim=16, secagg="hardened", reputation=True, seed=11, screening="mpc",
++                                collusion_check=True, collusion_window=W, collusion_threshold=0.5, collusion_group=3)
++    ag.malicious, ag.attack = [], "none"
++    ag.anon, ag.reputation = anon, None
++    ag.board = ChainBoard(anon)
++    ag.beacon = anon.beacon(ag.board)
++    ag.set_global_model({"w": np.zeros((10, 20)), "b": np.zeros(10)})
++    ref = ag.reference_model
++    rows = sketchSecAggAggregator._zk_rows(_float_keys(ref), ref, 210)
++    anon.setup_remote(dict(n=N, d=210, t=None, rows=rows, k=16, prime=BN254_R, beacon_n=5, beacon_t=3, members_t=3,
++                           class_check=False, tier_w=anon.tier_w, c1_attack="none", attack="none", seed=11,
++                           mpc_root=os.environ["BCFL_MPSPDZ"], mpc_port=14000, mpc_parties=5),
++                      training=None, global_state=ref)
++    rr = np.random.default_rng(5)
++    g = rr.standard_normal(210)
++    g /= np.linalg.norm(g)
++
++    def models():
++        out = []
++        for _ in range(N):
++            u = 0.02 * (g + 0.15 * rr.standard_normal(210) / np.sqrt(210))
++            out.append({"w": ref["w"] + u[:200].reshape(10, 20), "b": ref["b"] + u[200:]})
++        return out
++
++    faults = {1: ("client", 4, "bad_share_silent"), 2: ("client", 5, "bad_share"), 3: ("member", 3, "false_complaint"),
++              4: ("client", 6, "no_share"), 5: ("corrupt", 2, None)}
++    log = []
++    for r in range(ROUNDS):
++        f = faults.get(r)
++        if f and f[0] == "client":
++            anon.cheat(f[1], r, f[2])
++        elif f and f[0] == "member":
++            anon.members[f[1] - 1].call("share_fault", rnd=r, kind=f[2])
++        elif f and f[0] == "corrupt":
++            anon.corrupt_member(f[1], r)
++        if r == 4:
++            anon.members[3].call("share_fault", rnd=r, kind="no_check")
++        anon.train(r, local_states=models())
++        t0 = time.time()
++        slots = anon.begin_round(r)
++        ag.anon_slots = slots
++        agg = ag.aggregate()
++        ag.deliver_global(agg, N)
++        acc = list(ag.last_checks_accepted) if ag.last_checks_accepted is not None else None
++        anon.end_round(r, slots, acc, getattr(ag, "anon_public", None))
++        anon.view.sync()
++        vt = anon.view.vtrees[r]
++        verdict = {c: vt.lookup(slots.nullifiers[slots.slot_of(c)])[0] for c in range(N)}
++        whys = [x.get("why") for x in anon.member_reports.get(r, [])]
++        log.append(dict(rnd=r, slots=slots, acc=acc, dropped=list(getattr(ag, "last_share_dropped", [])),
++                        link_rej=list(getattr(ag, "last_link_rejected", []) or []),
++                        alarms=list(getattr(ag, "last_alarms", []) or []), verdict=verdict, why=whys, void=vt.root == Z.VerdictTree({}).root,
++                        complaints=dict(anon.share_reports.get(r, {})), secs=time.time() - t0))
++        print(f"  round {r}: complaints {log[-1]['complaints']}, void {log[-1]['void']}, "
++              f"rejected {[c for c, v in verdict.items() if v == Z.REJECTED]}, {log[-1]['secs']:.0f}s", flush=True)
++
++    A_, R_ = Z.ACCEPTED, Z.REJECTED
++    nul = lambda x, c: x["slots"].nullifiers[x["slots"].slot_of(c)]      # noqa: E731
++    x0, x1, x2, x3, x4, x5 = log
++    def follows(x):                      # the members' verdicts = the screening's accepted set
++        return x["acc"] is not None and all(x["verdict"][c] == (A_ if x["slots"].slot_of(c) in set(x["acc"]) else R_)
++                                            for c in range(N))
++    check("round 0: every member posts its share check, no complaint, verdicts = the screening's",
++          all(v == [] for v in x0["complaints"].values()) and len(x0["complaints"]) == 5 and follows(x0) and not x0["void"])
++    check("round 1: member 2 complains about client 4's share (and only that one)",
++          x1["complaints"][2] == [nul(x1, 4)] and all(x1["complaints"][m] == [] for m in (1, 3, 4, 5)))
++    check("round 1: client 4 did not answer: its slot is dropped and rejected, the round is kept",
++          x1["dropped"] == [x1["slots"].slot_of(4)] and x1["verdict"][4] == R_ and follows(x1) and not x1["void"])
++    check("round 1: no member blamed: every posting member's verdicts came through (no 'changed a share')",
++          all(w is None for w in x1["why"]), str(x1["why"]))
++    check("round 2: client 5's wrong share is complained about, it answers, its slot is kept "
++          "(judged by the screening like any other)",
++          x2["complaints"][2] == [nul(x2, 5)] and x2["dropped"] == [] and x2["slots"].slot_of(5) not in x2["link_rej"]
++          and follows(x2) and not x2["void"])
++    check("round 3: member 3's false complaint is answered by the client: slot kept, round kept",
++          len(x3["complaints"][3]) == 1 and x3["dropped"] == [] and follows(x3) and not x3["void"])
++    check("round 4: the share client 6 never sent member 2 is complained about and answered, slot accepted",
++          x4["complaints"][2] == [nul(x4, 6)] and x4["dropped"] == [] and x4["slots"].slot_of(6) not in x4["link_rej"] and follows(x4)
++          and not x4["void"])
++    check("round 4: member 4 posted no share check; the round still closed (after the window) and is kept",
++          x4["complaints"][4] is None and not x4["void"])
++    check("round 5: member 2 changes a share it received correctly: no complaint, the round is void and "
++          "member 2 is named", x5["void"] and all(v == [] for v in x5["complaints"].values())
++          and any("member 2 input a tag share" in a for a in x5["alarms"]), str(x5["alarms"])[:120])
++    for fn in ("shutdown", "close", "stop"):
++        if hasattr(anon, fn):
++            getattr(anon, fn)()
++            break
++
++
++if __name__ == "__main__":
++    part_a()
++    if "--ledger" not in sys.argv:
++        if not os.environ.get("BCFL_MPSPDZ"):
++            sys.exit("part B needs BCFL_MPSPDZ (or run with --ledger)")
++        part_b()
++    print(f"\n{passed}/{total} checks passed")
++    sys.exit(0 if passed == total else 1)
+diff --git a/zk/README.md b/zk/README.md
+index 06e1fe3..7fc497b 100644
+--- a/zk/README.md
++++ b/zk/README.md
+@@ -338,6 +338,7 @@ one-round keys (signing, box, ZK commitment key) and sends no private key anywhe
+ | `test_c2_p3.py` | hardened round on slots, in-process, plaintext screening | 18/18 |
+ | `test_c2_p4.py` | 13 processes, MPC tag linking from shares, members' own verdicts and own checks of the MPC inputs, members' own keys, beacon and attestations, a cheating client, member, coordinator and withholding dealer, cost report, adversary-view dump and linkage attacks; R3: the server holds no update, sketch or client private key | 38/38 |
+ | `test_c2_r3.py` | 13 processes, every C1 client and server attack with the clients' C1 part in their own processes (one attack per round, 12 rounds) | 13/13 |
++| `test_c2_s0.py` | committee upgrade Step 0, share complaints: A the ledger (who may complain and answer, when, closeRound waits); B 13 processes and the MPC, a client's wrong / missing share with and without an answer, a member's false complaint, a member that posts no check, a member that changes a good share | 24/24 |
+ 
+ `test_c2_p4.py` (8 clients, 3 colluders, 10 rounds, one whitewash): the MPC's collusion flags equal
+ the plaintext rule on the true identities in every round; client 7's wrong tag (round 3) is caught;
+@@ -353,6 +354,34 @@ a client's own device. Proving time per circuit on its own is measured by `test_
+ 
+ C1 `test_phase1-5.py` all still pass: 28, 17, 28, 18 and 17 checks.
+ 
++# Committee upgrade, Step 0: members check their own share (`chainfl/sharecheck.py`)
++
++Before Step 0 a member checked a client's list of share commitments against the round-key hash on
++chain, but not that its own share opens its own commitment. A client could send one member a wrong
++share; the MPC then showed a mismatch for that member, and the round was void with the member
++blamed. Now, before the round closes:
++
++1. every member checks each upload's share and posts `postShareCheck(round, badNullifiers)` (once
++   per round; an empty list when all is well);
++2. a client named in a complaint answers with `answerShareComplaint`: that one share, its salt, the
++   round keys and the commitments, sent through the relayer. One of n additive shares reveals
++   nothing about the tag. Every reader checks the answer off chain (round-key hash, then the
++   Poseidon opening), as with the beacon's group checks; junk answers are ignored;
++3. `closeRound` waits until all members have checked (or `shareWindow` after the last upload, if
++   one is down) and `shareWindow` after the last complaint (`closeAllowedAt`), so the server
++   cannot close before a member can complain or a client can answer. `shareWindow` = 10 s in the
++   process system (`anonprocs.SHARE_WINDOW`), 0 in the in-process tests;
++4. a complaint with no valid answer at close drops the client's slot (verdict rejected); members
++   and coordinator skip it in the share-mismatch check. With a valid answer the complaining member
++   inputs the published share, so a mismatch inside the MPC afterwards can only be that member's.
++
++Members also keep every share message they receive for a nullifier (anyone can send one) and use
++one that matches the chain, and take a slot's signing key from the relayed slot keys (checked
++against the round-key hash) when the client sent them nothing.
++
++Gas (test_c2_s0.py): `postShareCheck` 67,085 mean (about 50k with no complaint), 5 per round;
++`answerShareComplaint` 37,206.
++
+ # Phase 5: evaluation (`c2_eval.py`, `c2_linkage.py`, `summarize_c2.py`)
+ 
+ All runs: FashionMNIST, 10 clients (3 attackers), 30 rounds (6 epochs), the full system with C2

@@ -92,7 +92,7 @@ class ProcessAnonSystem(AnonSystem):
     def __init__(self, n_clients, malicious=(), epoch_len=Z.E, out_prefix="results/run_onchain", sybil=0,
                  rep_init=0.75, rep_tau=0.6, probation=0, reward_tau=0.9, fund_per_epoch=10 ** 18,
                  committee_size=5, threshold=3, beta=0.7, penalty=0.5, base_port=None, log_dir=None,
-                 remote_clients=True):
+                 remote_clients=True, standby=0, member_deadline=None, history_backup=None):
         if epoch_len != Z.E:
             raise ValueError(f"--epoch-len must be {Z.E}: the circuits are compiled for E = {Z.E}")
         if abs(beta - Z.BN / Z.BD) > 1e-9 or abs(penalty - Z.PN / Z.PD) > 1e-9:
@@ -125,39 +125,59 @@ class ProcessAnonSystem(AnonSystem):
         self.log_dir = log_dir or os.path.join(os.path.dirname(out_prefix) or ".", "c2agents")
         os.makedirs(self.log_dir, exist_ok=True)
         listener = c2net.listen(base)
-        self.member_ports = [base + 1 + m for m in range(committee_size)]
-        self._procs = []
-        roles = [("member", m + 1) for m in range(committee_size)] + \
+        # Step 1: `standby` extra member processes wait in the chain's standby queue
+        n_all = committee_size + int(standby)
+        all_ports = [base + 1 + m for m in range(n_all)]
+        self.member_ports = all_ports[:committee_size]
+        self._procs, self._member_proc = [], {}
+        roles = [("member", m + 1) for m in range(n_all)] + \
                 [("client", c) for c in range(n_clients)] + [("client", n_clients + s) for s in range(sybil)]
         env = dict(os.environ)
         for role, idx in roles:
             cmd = [sys.executable, "-m", "chainfl.c2agent", "--role", role, "--index", str(idx),
                    "--coord-port", str(base)]
             if role == "member":
-                cmd += ["--share-port", str(self.member_ports[idx - 1])]
+                cmd += ["--share-port", str(all_ports[idx - 1])] + (["--standby"] if idx > committee_size else [])
             log = open(os.path.join(self.log_dir, f"{role}{idx}.log"), "w")
-            self._procs.append(subprocess.Popen(cmd, cwd=_ROOT, env=env, stdout=log, stderr=subprocess.STDOUT))
+            # own session: a member and its MPC party can be stopped together (a crash, Step 1 test)
+            pr = subprocess.Popen(cmd, cwd=_ROOT, env=env, stdout=log, stderr=subprocess.STDOUT,
+                                  start_new_session=(role == "member"))
+            self._procs.append(pr)
+            if role == "member":
+                self._member_proc[idx] = pr
         peers = {}
         for _ in roles:
             conn = listener.accept()
             hello = conn.recv()
             peers[(hello["role"], hello["index"])] = c2net.Peer(conn, hello["role"], hello["index"], hello)
         listener.close()
+        deadline = member_deadline if member_deadline is not None else float(os.environ.get("BCFL_C2_DEADLINE", 600))
+        for (role, idx), p in peers.items():
+            if role == "member":
+                p.deadline = deadline                    # Step 1: a member that does not answer is down
+                p.port = all_ports[idx - 1]
         self.members = [peers[("member", m + 1)] for m in range(committee_size)]
+        self.standbys = [peers[("member", m + 1)] for m in range(committee_size, n_all)]
+        self.committee_version = 0
+        self.seat_changes = []                           # Step 1: [(round, seat, old idx, new idx, reason)]
+        self.committee_listeners = []                    # called after a seat change (the aggregator)
+        self.down = set()                                # seats whose member is down this round
+        # Step 1: back up the MPC's collusion history with the members (on when there are standbys)
+        self.history_backup = bool(standby) if history_backup is None else bool(history_backup)
         self.client_peers = [peers[("client", c)] for c in range(n_clients)]
         self.sybil_peers = [peers[("client", n_clients + s)] for s in range(sybil)]
         self.sybils = self.sybil_peers
         self.committee = [MemberProxy(p) for p in self.members]
 
         # ---------------------------------------------------------------- chain
-        for p in self.members:
+        for p in self.members + self.standbys:
             self.server.transfer(p.hello["address"], "10 ether", silent=True)
         for p in self.client_peers + self.sybil_peers:
             self.server.transfer(p.hello["address"], self.params["stake"] + 10 ** 17, silent=True)
         self.ledger = deploy(self.server, self.committee, threshold, self.params, share_window=SHARE_WINDOW)
         self.share_reports = {}                          # round -> each member's complaints (Step 0)
         self.view = ChainView(self.ledger)
-        for p in self.members:
+        for p in self.members + self.standbys:
             p.call("init", ledger=self.ledger.address)
         for p in self.client_peers + self.sybil_peers:
             p.call("init", ledger=self.ledger.address, member_ports=self.member_ports, remote=self.remote_clients)
@@ -199,15 +219,29 @@ class ProcessAnonSystem(AnonSystem):
         observer; this side only connects the coordinator and the clients' sketch inputs."""
         mpc.prepare()
         os.makedirs(mpc.log_dir, exist_ok=True)
+        hb = getattr(mpc, "hb", 0)
+        restore_round = None
+        if hb:                                           # Step 1: the newest backup most members hold
+            held = [r for r in c2net.call_all(self.members, "backup_round") if r is not None]
+            if held:
+                restore_round = max(set(held), key=lambda r: (held.count(r), r))
+        holders = []
+        tag = f"_{mpc.restarts}" if getattr(mpc, "restarts", 0) else ""
         for q, p in enumerate(self.members):
             argv, cwd = mpc.party_command(q)
-            p.call("start_party", argv=argv, cwd=cwd, log=os.path.join(mpc.log_dir, f"party{q}.log"))
+            if p.call("start_party", argv=argv, cwd=cwd, log=os.path.join(mpc.log_dir, f"party{q}{tag}.log"),
+                      hb=hb, restore_round=restore_round):
+                holders.append(q)
         mpc.start()
         for o, p in enumerate(self.members):
             p.call("connect_observer", root=mpc.root, port=mpc.port, parties=mpc.parties,
                    client_id=mpc.n + 1 + o, n=mpc.n, k=mpc.k, c=mpc.c, zk=mpc.zk, prime=mpc.prime)
         mpc.feed = self._feed
         mpc.observe = lambda stage, cnt: c2net.call_all(self.members, "observe", stage=stage, count=cnt)
+        if hb:
+            ok = mpc.restore(holders)
+            self.restores = getattr(self, "restores", [])
+            self.restores.append(dict(round=restore_round, holders=[q + 1 for q in holders], kept=ok))
         if self.remote_clients:                          # R3: each slot's process inputs its own sketch
             mpc.client_input = self.c1_mpc_input
         self.mpc = mpc
@@ -260,7 +294,11 @@ class ProcessAnonSystem(AnonSystem):
         """Step 0, before the round closes: every member checks its shares and posts its share
         check; the clients complained about answer (the opened share, through the relayer)."""
         pub = [(slots.nullifiers[s], *slots.pub[s]) for s in range(len(slots.nullifiers))]
-        reps = c2net.call_all(self.members, "check_shares", rnd=rnd, slot_pub=pub)
+        reps, down = c2net.call_alive(self.members, "check_shares", rnd=rnd, slot_pub=pub)
+        if down:                                         # Step 1: the round cannot run without them
+            self.down |= {m + 1 for m in down}
+            slots.void = f"member(s) {sorted(m + 1 for m in down)} did not answer"
+            return
         self.share_reports[rnd] = {m + 1: r.get("complaints") for m, r in enumerate(reps)}
         for r in reps:
             if r.get("gas"):
@@ -382,16 +420,19 @@ class ProcessAnonSystem(AnonSystem):
     def beacon(self, board):
         return RemoteBeacon(self, board, len(self.members), int(self.ledger.threshold()))
 
-    def pin_keys(self, members, server):
+    def pin_keys(self, members, server, version=0):
         """The committee's signing and box keys, the server's signing key and the members'
-        addresses, pinned in every member once (a key registry on chain in a deployment)."""
+        addresses, pinned in every member once (a key registry on chain in a deployment).
+        Step 1: pinned again after a seat change, for the chain's new committee version."""
         boxes = {m + 1: p.hello["box_pk"] for m, p in enumerate(self.members)}
         addrs = {m + 1: p.hello["address"] for m, p in enumerate(self.members)}
-        ok = c2net.call_all(self.members, "pin_keys", members=members, server=server, boxes=boxes, addresses=addrs)
+        ok = c2net.call_all(self.members, "pin_keys", members=members, server=server, boxes=boxes, addresses=addrs,
+                            version=version)
         if not all(ok):
             raise RuntimeError("a member refused the keys (not its own, or they differ from the pinned ones)")
         if self.remote_clients:
-            ok = c2net.call_all(self.client_peers + self.sybil_peers, "pin_keys", members=members, server=server)
+            ok = c2net.call_all(self.client_peers + self.sybil_peers, "pin_keys", members=members, server=server,
+                                version=version)
             if not all(ok):
                 raise RuntimeError("a client refused the keys (they differ from the pinned ones)")
 
@@ -426,17 +467,108 @@ class ProcessAnonSystem(AnonSystem):
         if not self.ledger.roundClosed(rnd):
             self._gas("closeRound", close_round(self.ledger, self.server, rnd))
         ran = rnd in self._mpc_rounds and (self.mpc is None or rnd not in self.mpc.closed_early)
-        for p in self.members:
+        for m, p in enumerate(self.members):
             if self.ledger.verdictFinal(rnd):
                 break
-            r = p.call("post_verdict", rnd=rnd, ran=ran, public=payload)
-            self.member_reports.setdefault(rnd, []).append(r)
+            if (m + 1) in self.down:
+                continue
+            try:
+                r = p.call("post_verdict", rnd=rnd, ran=ran, public=payload)
+            except c2net.AgentDown:
+                self.down.add(m + 1)
+                continue
+            self.member_reports.setdefault(rnd, []).append(dict(r, member=m + 1))
             if r.get("posted"):
                 self.gas.setdefault("postVerdictRoot", []).append(r["gas"])
         if not self.ledger.verdictFinal(rnd):
             raise RuntimeError(f"round {rnd}: the committee did not finalise the verdict root")
+        self._replace_seats(rnd)
         if (rnd + 1) % Z.E == 0:
             self._end_epoch(rnd // Z.E)
+
+    # ------------------------------------------------------------------ Step 1: seat changes
+    def _replace_seats(self, rnd):
+        """After a void round: the members vote out a member that is down (reason 2) or that
+        changed a share (reason 1); each checks the reason itself before it votes. A seat changes
+        only when `threshold` of them agree; then the next standby takes it."""
+        faults = {}
+        for m in sorted(self.down):
+            faults[m] = 2
+        alive = [(m, p) for m, p in enumerate(self.members) if (m + 1) not in self.down]
+        seen, _ = c2net.call_alive([p for _, p in alive], "fault_parties", rnd=rnd)
+        for qs in seen:                                  # each member's own view (it votes on that)
+            for q in qs or []:
+                faults.setdefault(q + 1, 1)
+        if not faults:
+            return
+        self.seat_faults = getattr(self, "seat_faults", {})
+        self.seat_faults[rnd] = dict(faults)
+        if int(self.ledger.memberStake()) == 0 or int(str(self.ledger.nextStandby()), 16) == 0:
+            return                                       # no standby: nobody can take the seat
+        before = int(self.ledger.committeeVersion())
+        for seat, reason in sorted(faults.items()):
+            if int(str(self.ledger.nextStandby()), 16) == 0:
+                break
+            voters = [p for m, p in enumerate(self.members) if (m + 1) != seat and (m + 1) not in self.down]
+            for p in voters:
+                if str(self.ledger.committee(seat - 1)) != str(self.members[seat - 1].hello["address"]):
+                    break                                # replaced already
+                try:
+                    v = p.call("vote_replace", rnd=rnd, seat=seat, reason=reason)
+                except c2net.AgentDown:
+                    continue
+                if v.get("voted"):
+                    self.gas.setdefault("voteReplace", []).append(v["gas"])
+        if int(self.ledger.committeeVersion()) != before:
+            self._reseat(rnd, faults)
+
+    def _reseat(self, rnd, faults):
+        """The chain changed seats: the standby processes take them, the MPC restarts with the
+        new committee, and every member, client and the board registry pin the new keys."""
+        chain = [str(a) for a in self.ledger.committeeList()]
+        by_addr = {str(p.hello["address"]): p for p in self.members + self.standbys}
+        mpc = self.mpc
+        if mpc is not None:                              # every party stops; the MPC restarts below
+            for p in self.members:
+                try:
+                    p.call("stop_party")
+                except c2net.AgentDown:
+                    pass
+            mpc.stop()
+        for seat in range(len(self.members)):
+            new = by_addr.get(chain[seat])
+            if new is None:
+                raise RuntimeError(f"seat {seat + 1}: its chain account {chain[seat]} is no agent here")
+            old = self.members[seat]
+            if new is old:
+                continue
+            if not new.call("take_seat", seat=seat + 1):
+                raise RuntimeError(f"seat {seat + 1}: the standby refused it (not its account on chain)")
+            self.members[seat] = new
+            self.committee[seat] = MemberProxy(new)
+            self.member_ports[seat] = new.port
+            if new in self.standbys:
+                self.standbys.remove(new)
+            self.seat_changes.append((rnd, seat + 1, old.index, new.index, faults.get(seat + 1)))
+        self.down = set()
+        self.committee_version = int(self.ledger.committeeVersion())
+        if self.remote_clients:
+            c2net.call_all(self.client_peers + self.sybil_peers, "set_member_ports", member_ports=self.member_ports)
+        for f in self.committee_listeners:
+            f(self.committee_version)
+        if mpc is not None:
+            mpc.restart_base()
+            self.attach_mpc(mpc)
+
+    def kill_member(self, seat):
+        """Test hook: member `seat`'s process and its MPC party stop at once (a crash)."""
+        import signal
+        pr = self._member_proc[self.members[seat - 1].index]
+        try:
+            os.killpg(pr.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        pr.wait(timeout=30)
 
     def _end_epoch(self, ep):
         live = [p for p in self.client_peers + self.sybil_peers]

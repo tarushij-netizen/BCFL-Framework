@@ -65,17 +65,43 @@ def to_wire(obj):
     return obj
 
 
-class Peer:
-    """The coordinator's handle on one agent process: call(op, **args) -> reply."""
+class AgentDown(Exception):
+    """An agent did not answer by its deadline, or its process is gone (Step 1)."""
 
-    def __init__(self, conn, role, index, hello):
+    def __init__(self, peer, why):
+        super().__init__(f"{peer.role} agent {peer.index}: {why}")
+        self.peer, self.why = peer, why
+
+
+class Peer:
+    """The coordinator's handle on one agent process: call(op, **args) -> reply. deadline (s):
+    a reply that does not come by then raises AgentDown, and so does a closed connection; the
+    peer is then marked down for good (a late reply would be out of step)."""
+
+    def __init__(self, conn, role, index, hello, deadline=None):
         self.conn, self.role, self.index, self.hello = conn, role, index, hello
+        self.deadline, self.down = deadline, None
 
     def send(self, op, **args):
-        self.conn.send(to_wire({"op": op, **args}))
+        if self.down:
+            raise AgentDown(self, self.down)
+        try:
+            self.conn.send(to_wire({"op": op, **args}))
+        except (OSError, EOFError) as e:
+            self.down = f"connection lost ({type(e).__name__})"
+            raise AgentDown(self, self.down)
 
     def recv(self):
-        r = self.conn.recv()
+        if self.down:
+            raise AgentDown(self, self.down)
+        try:
+            if self.deadline is not None and not self.conn.poll(self.deadline):
+                self.down = f"no reply within {self.deadline:g} s"
+                raise AgentDown(self, self.down)
+            r = self.conn.recv()
+        except (OSError, EOFError) as e:
+            self.down = f"connection lost ({type(e).__name__})"
+            raise AgentDown(self, self.down)
         if isinstance(r, dict) and r.get("error"):
             raise RuntimeError(f"{self.role} agent {self.index}: {r['error']}")
         return r
@@ -107,3 +133,23 @@ def call_all(peers, op, limit=None, **args):
             peers[nxt].send(op, **args)
             nxt += 1
     return out
+
+
+def call_alive(peers, op, **args):
+    """Same request to several agents; an agent that is down (or goes down) gives None and is
+    listed. Returns (replies, [indices of the peers that are down])."""
+    peers = list(peers)
+    sent = []
+    for i, p in enumerate(peers):
+        try:
+            p.send(op, **args)
+            sent.append(i)
+        except AgentDown:
+            pass
+    out, down = [None] * len(peers), [i for i in range(len(peers)) if i not in sent]
+    for i in sent:
+        try:
+            out[i] = peers[i].recv()
+        except AgentDown:
+            down.append(i)
+    return out, sorted(down)

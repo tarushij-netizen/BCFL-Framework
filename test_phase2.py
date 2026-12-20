@@ -25,9 +25,14 @@ def check(name, ok, detail=""):
     print(f"[{'PASS' if ok else 'FAIL'}] {name} {detail}")
 
 
+RULE = os.environ.get("BCFL_COLL_RULE", "pairs")     # group: the group collusion rule (threshold 0.45)
+
+
 def make(screening):
     return sketchSecAggAggregator(sketch_dim=K, secagg="hardened", reputation=True, class_check=True,
-                                  collusion_check=True, screening=screening)
+                                  collusion_check=True, screening=screening, collusion_rule=RULE,
+                                  collusion_threshold=0.45 if RULE == "group" else 0.5,
+                                  screen_excl_flagged=os.environ.get("BCFL_SXF") == "1")
 
 
 def synthetic_round(rng, r, n=10, k=64, c=10):
@@ -66,8 +71,15 @@ rng = np.random.default_rng(7)
 times = []
 all_same = True
 caught_rounds = []
-for r in range(8):
-    V, P = synthetic_round(rng, r)
+# BCFL_REAL=<dump dir>: the rounds are real recorded sketches and class profiles (a plaintext
+# --dump-screening run) instead of the synthetic ones; 0, 1, 2 are the attackers there too
+REAL = sorted(glob.glob(os.path.join(os.environ["BCFL_REAL"], "round_*.npz"))) if os.environ.get("BCFL_REAL") else []
+for r in range(len(REAL) or 8):
+    if REAL:
+        z = np.load(REAL[r])
+        V, P = z["sketches"], z["profiles"]
+    else:
+        V, P = synthetic_round(rng, r)
     w_p = [plain.reputation.get(i) for i in range(10)]
     w_m = [mpc.reputation.get(i) for i in range(10)]
     Vw = [V[i] * w_p[i] for i in range(10)]     # clients pre-scale by their public weight

@@ -235,7 +235,8 @@ class Task:
                               epoch_len=self.global_args.get('epoch_len', 5), out_prefix=prefix,
                               sybil=self.global_args.get('sybil', 0), rep_init=rep_obj.init, rep_tau=rep_obj.tau,
                               probation=rep_obj.probation, reward_tau=self.global_args.get('reward_tau', 0.9),
-                              beta=rep_obj.beta, penalty=rep_obj.penalty)
+                              beta=rep_obj.beta, penalty=rep_obj.penalty,
+                              standby=self.global_args.get('standby', 0))
             self.server.anon = anon
             self.server.reputation = None
             self.server.board = ChainBoard(anon)
@@ -258,7 +259,7 @@ class Task:
                              'rej_collusion', 'rej_reputation', 'collusion_max_cos', 'rej_vss',
                              'bad_reveal_holders', 'round_discarded', 'server_alarms', 'privacy_breach',
                              'model_alarms', 'rej_zk', 'zk_late_removed', 'train_s', 'aggregate_s',
-                             'secagg_s', 'zk_s', 'mpc_s'])
+                             'secagg_s', 'zk_s', 'mpc_s', 'clip_bound', 'clipped'])
         client_test = self.global_args.get('client_test', True)
 
         for i in range(self.global_args['communication_round']):
@@ -348,7 +349,10 @@ class Task:
                                 + [f"{t_train:.3f}", f"{t_agg:.3f}",
                                    f"{getattr(self.server, 'last_secagg_seconds', 0.0):.3f}",
                                    f"{getattr(self.server, 'last_zk_seconds', 0.0):.3f}",
-                                   f"{getattr(self.server, 'last_mpc_seconds', 0.0):.3f}"])
+                                   f"{getattr(self.server, 'last_mpc_seconds', 0.0):.3f}",
+                                   '' if getattr(self.server, 'last_clip_bound', None) is None
+                                   else f"{self.server.last_clip_bound:.5f}",
+                                   ' '.join(map(str, getattr(self.server, 'last_clipped', []) or []))])
                 f.flush()
         if writer:
             f.close()
